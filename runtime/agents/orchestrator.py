@@ -113,7 +113,7 @@ class MultiAgentPipeline:
         Stage 4: Report Agent synthesizes verified findings into a first-class Grounded Report DataObject.
         """
         if read_plan is not None:
-            if analysis_sql_or_python or authorized_table_objects is None or not query_principal:
+            if not isinstance(read_plan, dict) or analysis_sql_or_python or authorized_table_objects is None or not query_principal:
                 raise PermissionError("Explicit authorized dataset scope and principal required")
             # The report and quality stages have a single target. Until their
             # provenance supports multiple sources, this route accepts only a
@@ -153,7 +153,7 @@ class MultiAgentPipeline:
         pipeline_trace["stages"].append({
             "stage": 1,
             "agent": "agent_research",
-            "action": "hybrid_search",
+            "action": "authorized_target_selection" if read_plan is not None else "hybrid_search",
             "found_objects_count": len(search_res["output"]),
             "duration_ms": s1_duration
         })
@@ -164,7 +164,7 @@ class MultiAgentPipeline:
         s2_start = time.time()
         if read_plan is not None:
             compute_res = verified_compute
-        elif analysis_sql_or_python.strip().upper().startswith("SELECT"): 
+        elif analysis_sql_or_python.strip().upper().startswith("SELECT"):
             compute_res = self.analysis_agent.execute_capability(
                 Capability.QUERY_SQL,
                 {"query": analysis_sql_or_python}
@@ -187,7 +187,7 @@ class MultiAgentPipeline:
         # STAGE 3: QUALITY AGENT
         # ---------------------------------------------------------------------
         s3_start = time.time()
-        target_obj = self.storage.get_object(target_dataset_id)
+        target_obj = scoped[0] if read_plan is not None else self.storage.get_object(target_dataset_id)
         import pandas as pd
         import io
         df = None
