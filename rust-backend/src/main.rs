@@ -74,7 +74,7 @@ fn capability_for(method: &Method, path: &str) -> Option<&'static str> {
     if method == Method::POST {
         match path {
             "/api/compute/python" | "/api/python" => return Some("compute_python"),
-            "/api/compute/sql" => return Some("query_sql"),
+            "/api/compute/sql" | "/api/compute/read-plan" => return Some("query_sql"),
             "/api/workflows/execute" => return Some("execute_workflow"),
             "/api/vectors/recompute" => return Some("transform_data"),
             "/api/objects" | "/api/objects/" => return Some("create_object"),
@@ -426,6 +426,21 @@ async fn compute_sql(
         None => sql_engine::execute_sql(&req.query, &state.db),
     };
     Json(result)
+}
+
+async fn compute_read_plan(
+    State(state): State<AppState>,
+    Extension(CurrentUser(user)): Extension<CurrentUser>,
+    Json(plan): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let user = user.ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "Authenticated user required"))?;
+    if !role_capabilities(&user.role).contains(&"query_sql") {
+        return Err(ApiError::new(StatusCode::FORBIDDEN, "Query capability required"));
+    }
+    let result = tokio::task::spawn_blocking(move || {
+        sql_engine::execute_read_plan(&plan, &state.db, &user.id, user.role == "admin")
+    }).await.map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "Read plan execution failed"))?;
+    result.map(Json).map_err(|_| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "Invalid or unauthorized read plan"))
 }
 
 async fn compute_python() -> (StatusCode, Json<Value>) {
@@ -845,6 +860,7 @@ fn build_router(state: AppState) -> Router {
         .route("/api/search/", get(search))
         .route("/api/search", get(search))
         .route("/api/compute/sql", post(compute_sql))
+        .route("/api/compute/read-plan", post(compute_read_plan))
         .route("/api/compute/python", post(compute_python))
         .route("/api/query", post(unified_query))
         .route("/api/query/", post(unified_query))
