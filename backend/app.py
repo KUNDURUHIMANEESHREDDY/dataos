@@ -904,6 +904,24 @@ async def execute_agent(req: AgentExecutionRequest, current_user: Optional[User]
                 status_code=403,
                 detail=f"Capability '{capability.value}' is not permitted for role '{current_user.role}'.",
             )
+        if capability == Capability.QUERY_SQL:
+            if current_user is None:
+                raise HTTPException(status_code=401, detail="Authenticated user required")
+            if set(req.params) != {"read_plan"}:
+                raise HTTPException(status_code=422, detail="A structured read_plan is required")
+            if len(json.dumps(req.params, ensure_ascii=False).encode("utf-8")) > 64 * 1024:
+                raise HTTPException(status_code=413, detail="Read plan exceeds byte limit")
+            def execute_scoped():
+                datasets = dataos.storage.list_objects(object_type=ObjectType.DATASET.value, limit=100)
+                authorized = [obj for obj in datasets if _dataset_readable_by(obj, current_user)]
+                return agent.execute_capability(
+                    capability, req.params, authorized_table_objects=authorized,
+                    query_principal=current_user.id,
+                )
+            result = await run_in_threadpool(execute_scoped)
+            if not result.get("success"):
+                raise HTTPException(status_code=422, detail="Invalid or unauthorized read plan")
+            return result
         return agent.execute_capability(capability, req.params)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=f"Invalid capability: {req.capability}") from exc
