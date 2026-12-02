@@ -1517,3 +1517,28 @@ async fn structured_read_plan_enforces_principal_and_capability() {
     let (status, _) = call(&app, Method::POST, route, Some(plan(&shared_table)), Some(&viewer)).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
+
+
+#[tokio::test]
+async fn agent_read_plan_enforces_scope_and_rejects_legacy_sql() {
+    let (app, db) = test_app();
+    let owner = register(&app, &db, "operator").await;
+    let reader = register(&app, &db, "analyst").await;
+    let viewer = register(&app, &db, "viewer").await;
+    let id = create_dataset(&app, &owner, SAMPLE_CSV).await;
+    let table = format!("tbl_{}", &id[..8]);
+    let plan = json!({"table":table,"columns":["name"]});
+    let payload = |agent: &str, params: Value| json!({"agent_id":agent,"capability":"query_sql","params":params});
+    let route = "/api/agents/execute";
+    let (status, body) = call(&app, Method::POST, route, Some(payload("agent_analysis", json!({"read_plan":plan}))), Some(&owner)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["result"]["row_count"], 2);
+    for (token, expected) in [(Some(reader.as_str()), StatusCode::UNPROCESSABLE_ENTITY), (Some(viewer.as_str()), StatusCode::FORBIDDEN), (None, StatusCode::UNAUTHORIZED)] {
+        let (status, body) = call(&app, Method::POST, route, Some(payload("agent_analysis", json!({"read_plan":plan}))), token).await;
+        assert_eq!(status, expected, "{body}");
+    }
+    let (status, body) = call(&app, Method::POST, route, Some(payload("agent_analysis", json!({"query":"SELECT 1"}))), Some(&owner)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let (status, body) = call(&app, Method::POST, route, Some(payload("agent_report", json!({"read_plan":plan}))), Some(&owner)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+}
