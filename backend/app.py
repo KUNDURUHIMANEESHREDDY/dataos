@@ -6,6 +6,7 @@ search, provenance, agents, workflows, and catalog to the web frontend and exter
 """
 
 from __future__ import annotations
+import json
 import os
 import uuid
 import datetime
@@ -554,6 +555,44 @@ async def graph_analytics(algorithm: str = "pagerank"):
 async def compute_sql(req: SQLQueryRequest):
     res = dataos.sql(req.query)
     return res
+
+
+def _dataset_readable_by(obj: DataObject, user: User) -> bool:
+    """Evaluate persisted read grants only; write grants never imply read."""
+    if user.role == "admin":
+        return True
+    permissions = obj.permissions
+    if not isinstance(permissions, dict):
+        return False
+    if permissions.get("owner") == user.id:
+        return True
+    readers = permissions.get("read")
+    return (
+        isinstance(readers, list)
+        and all(isinstance(reader, str) for reader in readers)
+        and (user.id in readers or "*" in readers)
+    )
+
+
+@app.post("/api/compute/read-plan", summary="Execute authenticated structured read plan")
+async def compute_read_plan(
+    plan: Dict[str, Any],
+    current_user: User = Depends(require_capability(Capability.QUERY_SQL.value)),
+):
+    if len(json.dumps(plan, ensure_ascii=False).encode("utf-8")) > 64 * 1024:
+        raise HTTPException(status_code=413, detail="Read plan exceeds byte limit")
+    def execute():
+        # The list is created by the server, never supplied by the requester.
+        datasets = dataos.storage.list_objects(object_type=ObjectType.DATASET.value, limit=100)
+        authorized = [obj for obj in datasets if _dataset_readable_by(obj, current_user)]
+        return dataos.sql_engine.execute_read_plan(
+            plan, authorized_table_objects=authorized, agent_or_user=current_user.id
+        )
+    result = await run_in_threadpool(execute)
+    if not result.get("success"):
+        # Do not expose storage internals or distinguish private from missing data.
+        raise HTTPException(status_code=422, detail="Invalid or unauthorized read plan")
+    return result
 
 
 @app.post("/api/compute/python", summary="Execute Python Sandbox")
