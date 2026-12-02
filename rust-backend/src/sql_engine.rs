@@ -405,12 +405,6 @@ fn plan_identifier(name: &str) -> Result<String, String> {
     Ok(format!("\"{}\"", name.replace('"', "\"\"")))
 }
 
-fn plan_column(value: &Value, available: &[String]) -> Result<String, String> {
-    let name = value.as_str().filter(|name| available.iter().any(|col| col == name))
-        .ok_or("Unknown or unauthorized column")?;
-    plan_identifier(name)
-}
-
 fn plan_scalar(value: &Value) -> Result<rusqlite::types::Value, String> {
     use rusqlite::types::Value as SqlValue;
     match value {
@@ -424,66 +418,127 @@ fn plan_scalar(value: &Value) -> Result<rusqlite::types::Value, String> {
     }
 }
 
+fn plan_ref(value: &Value, base: &str, active: &HashSet<String>, schema: &HashMap<String, Vec<String>>) -> Result<(String, String), String> {
+    let (owner, name) = if let Some(name) = value.as_str() {
+        (base, name)
+    } else {
+        let obj = plan_object(value, &["table", "column"], &["table", "column"])?;
+        (obj["table"].as_str().ok_or("Invalid column table")?, obj["column"].as_str().ok_or("Invalid column name")?)
+    };
+    if !active.contains(owner) || !schema.get(owner).is_some_and(|cols| cols.iter().any(|col| col == name)) {
+        return Err("Unknown or unauthorized column".into());
+    }
+    Ok((owner.to_owned(), name.to_owned()))
+}
+
+fn qualified_plan_ref(reference: &(String, String)) -> Result<String, String> {
+    Ok(format!("{}.{}", plan_identifier(&reference.0)?, plan_identifier(&reference.1)?))
+}
+
 fn compile_read_plan(plan: &Value, schema: &HashMap<String, Vec<String>>) -> Result<(String, Vec<rusqlite::types::Value>), String> {
-    let plan = plan_object(plan, &["table", "columns", "filters", "order_by", "limit"], &["table", "columns"])?;
+    let plan = plan_object(plan, &["table", "columns", "filters", "order_by", "limit", "joins", "aggregates", "group_by"], &["table", "columns"])?;
     let table = plan["table"].as_str().ok_or("Unknown or unauthorized dataset")?;
-    let available = schema.get(table).ok_or("Unknown or unauthorized dataset")?;
-    let columns = plan_list(plan.get("columns"), 128, true)?;
-    let projections = columns.iter().map(|value| plan_column(value, available)).collect::<Result<Vec<_>, _>>()?;
-    if projections.iter().collect::<HashSet<_>>().len() != projections.len() {
-        return Err("Duplicate selected column".into());
+    if !schema.contains_key(table) { return Err("Unknown or unauthorized dataset".into()); }
+    let mut active = HashSet::from([table.to_owned()]);
+    let mut joins = Vec::new();
+    for item in plan_list(plan.get("joins"), 4, false)? {
+        let item = plan_object(item, &["table", "kind", "left", "right"], &["table", "kind", "left", "right"])?;
+        let target = item["table"].as_str().ok_or("Invalid join table")?;
+        if !schema.contains_key(target) || active.contains(target) { return Err("Invalid or unauthorized join".into()); }
+        let kind = match item["kind"].as_str() {
+            Some("inner") => "INNER JOIN",
+            Some("left") => "LEFT JOIN",
+            _ => return Err("Invalid join kind".into()),
+        };
+        let left = plan_ref(&item["left"], table, &active, schema)?;
+        active.insert(target.to_owned());
+        let right = plan_ref(&item["right"], table, &active, schema)?;
+        if right.0 != target { return Err("Join must connect a new table to an existing table".into()); }
+        joins.push(format!("{kind} {} ON {} = {}", plan_identifier(target)?, qualified_plan_ref(&left)?, qualified_plan_ref(&right)?));
+    }
+    let selected = plan_list(plan.get("columns"), 128, false)?.iter()
+        .map(|v| plan_ref(v, table, &active, schema)).collect::<Result<Vec<_>, _>>()?;
+    let aggregates = plan_list(plan.get("aggregates"), 32, false)?;
+    let groups = plan_list(plan.get("group_by"), 32, false)?.iter()
+        .map(|v| plan_ref(v, table, &active, schema)).collect::<Result<Vec<_>, _>>()?;
+    let group_set: HashSet<_> = groups.iter().collect();
+    if selected.is_empty() && aggregates.is_empty() { return Err("At least one projection required".into()); }
+    if group_set.len() != groups.len() { return Err("Duplicate grouping column".into()); }
+    if (!aggregates.is_empty() || !groups.is_empty()) && selected.iter().collect::<HashSet<_>>() != group_set {
+        return Err("Nonaggregate projections must exactly match grouping columns".into());
+    }
+    let mut names = HashSet::new();
+    let mut projections = Vec::new();
+    for reference in &selected {
+        if !names.insert(reference.1.to_lowercase()) { return Err("Duplicate selected column".into()); }
+        projections.push(qualified_plan_ref(reference)?);
+    }
+    let mut aggregate_aliases = HashSet::new();
+    for item in aggregates {
+        let item = plan_object(item, &["fn", "column", "as"], &["fn", "as"])?;
+        let function = match item["fn"].as_str() {
+            Some("count") => "COUNT", Some("sum") => "SUM", Some("avg") => "AVG",
+            Some("min") => "MIN", Some("max") => "MAX",
+            _ => return Err("Unsupported aggregate".into()),
+        };
+        let alias = item["as"].as_str().filter(|s| !s.is_empty() && s.len() <= 128).ok_or("Invalid aggregate alias")?;
+        if !names.insert(alias.to_lowercase()) { return Err("Duplicate selected column".into()); }
+        aggregate_aliases.insert(alias);
+        let expression = match item.get("column") {
+            Some(value) => qualified_plan_ref(&plan_ref(value, table, &active, schema)?)?,
+            None if function == "COUNT" => "*".to_owned(),
+            None => return Err("Aggregate requires a column".into()),
+        };
+        projections.push(format!("{function}({expression}) AS {}", plan_identifier(alias)?));
     }
     let mut sql = format!("SELECT {} FROM {}", projections.join(", "), plan_identifier(table)?);
+    for join in joins { sql.push(' '); sql.push_str(&join); }
     let mut parameters = Vec::new();
     let mut predicates = Vec::new();
     for item in plan_list(plan.get("filters"), 32, false)? {
         let item = plan_object(item, &["column", "op", "value"], &["column", "op", "value"])?;
-        let column = plan_column(&item["column"], available)?;
+        let column = qualified_plan_ref(&plan_ref(&item["column"], table, &active, schema)?)?;
         let op = match item["op"].as_str() {
-            Some("eq") => "=",
-            Some("ne") => "<>",
-            Some("lt") => "<",
-            Some("le") => "<=",
-            Some("gt") => ">",
-            Some("ge") => ">=",
+            Some("eq") => "=", Some("ne") => "<>", Some("lt") => "<",
+            Some("le") => "<=", Some("gt") => ">", Some("ge") => ">=",
             _ => return Err("Unsupported filter operator".into()),
         };
         let value = plan_scalar(&item["value"])?;
         if value == rusqlite::types::Value::Null {
-            let null_op = match op {
-                "=" => "IS NULL",
-                "<>" => "IS NOT NULL",
-                _ => return Err("Invalid null comparison".into()),
-            };
+            let null_op = match op { "=" => "IS NULL", "<>" => "IS NOT NULL", _ => return Err("Invalid null comparison".into()) };
             predicates.push(format!("{column} {null_op}"));
         } else {
             predicates.push(format!("{column} {op} ?"));
             parameters.push(value);
         }
     }
-    if !predicates.is_empty() {
-        sql.push_str(" WHERE ");
-        sql.push_str(&predicates.join(" AND "));
+    if !predicates.is_empty() { sql.push_str(" WHERE "); sql.push_str(&predicates.join(" AND ")); }
+    if !groups.is_empty() {
+        sql.push_str(" GROUP BY ");
+        sql.push_str(&groups.iter().map(qualified_plan_ref).collect::<Result<Vec<_>, _>>()?.join(", "));
     }
     let mut ordering = Vec::new();
     for item in plan_list(plan.get("order_by"), 16, false)? {
         let item = plan_object(item, &["column", "direction"], &["column", "direction"])?;
-        let column = plan_column(&item["column"], available)?;
-        let direction = match item["direction"].as_str() {
-            Some("asc") => "ASC",
-            Some("desc") => "DESC",
-            _ => return Err("Unsupported sort direction".into()),
+        let key = &item["column"];
+        let expression = if let Some(alias) = key.as_str().filter(|s| aggregate_aliases.contains(s)) {
+            plan_identifier(alias)?
+        } else {
+            let reference = plan_ref(key, table, &active, schema)?;
+            if (!aggregates.is_empty() || !groups.is_empty()) && !groups.contains(&reference) {
+                return Err("Cannot sort aggregate results by ungrouped column".into());
+            }
+            qualified_plan_ref(&reference)?
         };
-        ordering.push(format!("{column} {direction}"));
+        let direction = match item["direction"].as_str() {
+            Some("asc") => "ASC", Some("desc") => "DESC", _ => return Err("Unsupported sort direction".into()),
+        };
+        ordering.push(format!("{expression} {direction}"));
     }
-    if !ordering.is_empty() {
-        sql.push_str(" ORDER BY ");
-        sql.push_str(&ordering.join(", "));
-    }
+    if !ordering.is_empty() { sql.push_str(" ORDER BY "); sql.push_str(&ordering.join(", ")); }
     let limit = match plan.get("limit") {
         None => MAX_RESULT_ROWS as i64,
-        Some(value) => value.as_i64().filter(|n| (1..=MAX_RESULT_ROWS as i64).contains(n))
-            .ok_or("Invalid read-plan limit")?,
+        Some(value) => value.as_i64().filter(|n| (1..=MAX_RESULT_ROWS as i64).contains(n)).ok_or("Invalid read-plan limit")?,
     };
     sql.push_str(" LIMIT ?");
     parameters.push(rusqlite::types::Value::Integer(limit));
