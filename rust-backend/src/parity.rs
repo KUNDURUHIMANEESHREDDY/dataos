@@ -1401,7 +1401,9 @@ pub(crate) async fn knowledge_query(
 pub struct ResearchPipelineRequest {
     goal_prompt: String,
     target_dataset_id: String,
+    #[serde(default)]
     analysis_sql_or_python: String,
+    read_plan: Option<Value>,
     quality_rules: Option<Vec<Value>>,
 }
 
@@ -1453,6 +1455,21 @@ pub(crate) async fn pipeline_research(
         ));
     }
 
+    if request.read_plan.is_some() {
+        let user = user.as_ref().ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "Authenticated user required"))?;
+        let caps = crate::auth::role_capabilities(&user.role);
+        if !caps.contains(&"query_sql") || !caps.contains(&"execute_workflow") {
+            return Err(ApiError::new(StatusCode::FORBIDDEN, "Research and query capabilities required"));
+        }
+        if !request.analysis_sql_or_python.is_empty() {
+            return Err(ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "Provide only a structured read plan"));
+        }
+        let allowed = state.db.can_read_object(&request.target_dataset_id, &user.id, user.role == "admin").map_err(internal)?;
+        if !allowed {
+            return Err(ApiError::new(StatusCode::NOT_FOUND, "Dataset not found."));
+        }
+    }
+
     if let Some(user) = user.as_ref() {
         let allowed = state.db.can_access_object(
             &request.target_dataset_id,
@@ -1496,14 +1513,23 @@ pub(crate) async fn pipeline_research(
     // Stage 2 — analysis agent: verified computation. The Rust runtime has no
     // Python sandbox, so only read-only SQL can be honoured here.
     let analysis = request.analysis_sql_or_python.trim();
-    if !analysis.to_uppercase().starts_with("SELECT") {
+    if request.read_plan.is_none() && !analysis.to_uppercase().starts_with("SELECT") {
         return Err(ApiError::new(
             StatusCode::NOT_IMPLEMENTED,
             "Stage 2 of the research pipeline requires Python compute for non-SELECT analysis, which has not been migrated to Rust. Pass a read-only SELECT statement.",
         ));
     }
     let stage_started = Instant::now();
-    let compute_result = if let Some(user) = user.as_ref().filter(|user| user.role != "admin") {
+    let compute_result = if let Some(plan) = request.read_plan.as_ref() {
+        let user = user.as_ref().ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "Authenticated user required"))?;
+        let target_prefix: String = request.target_dataset_id.chars().take(8).collect();
+        if plan.get("table").and_then(Value::as_str) != Some(format!("tbl_{target_prefix}").as_str())
+            || plan.get("joins").is_some_and(|v| v.as_array().is_none_or(|items| !items.is_empty())) {
+            return Err(ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "Research plan must use the target dataset ID alias without joins"));
+        }
+        sql_engine::execute_dataset_read_plan(plan, &state.db, &user.id, user.role == "admin", &request.target_dataset_id)
+            .map_err(|_| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "Invalid or unauthorized research read plan"))?
+    } else if let Some(user) = user.as_ref().filter(|user| user.role != "admin") {
         sql_engine::execute_sql_for_owner(&request.analysis_sql_or_python, &state.db, &user.id)
     } else {
         sql_engine::execute_sql(&request.analysis_sql_or_python, &state.db)
