@@ -140,12 +140,12 @@ fn cell_value(value: &Value, real: bool) -> rusqlite::types::Value {
 
 fn create_table(conn: &Connection, name: &str, columns: &[String], rows: &[Vec<Value>]) -> Result<(), String> {
     let real_columns: Vec<bool> = columns.iter().enumerate().map(|(idx, _)| is_real_column(rows, idx)).collect();
-    let mut ddl = format!("CREATE TABLE \"{}\" (", name.replace('"', ""));
+    let mut ddl = format!("CREATE TABLE \"{}\" (", name.replace('"', "\"\""));
     for (index, column) in columns.iter().enumerate() {
         if index > 0 {
             ddl.push_str(", ");
         }
-        let safe_column = column.replace('"', "");
+        let safe_column = column.replace('"', "\"\"");
         ddl.push_str(&format!("\"{}\" {}", safe_column, if real_columns[index] { "REAL" } else { "TEXT" }));
     }
     ddl.push(')');
@@ -156,8 +156,8 @@ fn create_table(conn: &Connection, name: &str, columns: &[String], rows: &[Vec<V
     let placeholders = columns.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
     let insert = format!(
         "INSERT INTO \"{}\" ({}) VALUES ({})",
-        name.replace('"', ""),
-        columns.iter().map(|c| format!("\"{}\"", c.replace('"', ""))).collect::<Vec<_>>().join(", "),
+        name.replace('"', "\"\""),
+        columns.iter().map(|c| format!("\"{}\"", c.replace('"', "\"\""))).collect::<Vec<_>>().join(", "),
         placeholders
     );
     for row in rows {
@@ -218,7 +218,7 @@ fn execute_sql_scoped(query: &str, db: &Db, owner_id: Option<&str>) -> Value {
         });
     }
 
-    match execute_sql_inner(query, db, owner_id) {
+    match execute_sql_inner(query, db, owner_id, None) {
         Ok(value) => value,
         Err(error) => json!({
             "success": false,
@@ -234,7 +234,19 @@ fn execute_sql_scoped(query: &str, db: &Db, owner_id: Option<&str>) -> Value {
     }
 }
 
-fn execute_sql_inner(query: &str, db: &Db, owner_id: Option<&str>) -> Result<Value, String> {
+/// Execute a bounded structured plan over the authenticated user's readable datasets.
+/// An explicit admin decision is required for global scope; no anonymous fallback.
+pub fn execute_read_plan(plan: &Value, db: &Db, principal_id: &str, is_admin: bool) -> Result<Value, String> {
+    if principal_id.trim().is_empty() {
+        return Err("Authenticated principal required".into());
+    }
+    if plan.to_string().len() > MAX_QUERY_BYTES {
+        return Err("Read plan exceeds byte limit".into());
+    }
+    execute_sql_inner("", db, if is_admin { None } else { Some(principal_id) }, Some(plan))
+}
+
+fn execute_sql_inner(query: &str, db: &Db, owner_id: Option<&str>, plan: Option<&Value>) -> Result<Value, String> {
     let start = std::time::Instant::now();
     let datasets = if let Some(owner_id) = owner_id {
         db.list_objects_readable(owner_id, Some("dataset"), None, 100, 0)?
@@ -243,6 +255,7 @@ fn execute_sql_inner(query: &str, db: &Db, owner_id: Option<&str>) -> Result<Val
     };
     let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
     let mut registered_tables = Vec::new();
+    let mut registered_schema = HashMap::new();
     let mut source_object_ids = Vec::new();
 
     // Build the alias ownership map before registering any table. SQLite treats
@@ -281,6 +294,7 @@ fn execute_sql_inner(query: &str, db: &Db, owner_id: Option<&str>) -> Result<Val
                 continue;
             }
             if create_table(&conn, &table, &columns, &rows).is_ok() {
+                registered_schema.insert(table.clone(), columns.clone());
                 tables_for_object.push(table);
             }
         }
@@ -318,13 +332,17 @@ fn execute_sql_inner(query: &str, db: &Db, owner_id: Option<&str>) -> Result<Val
     let deadline = Instant::now() + Duration::from_secs(MAX_QUERY_SECONDS);
     conn.progress_handler(1_000, Some(move || Instant::now() >= deadline));
 
-    let mut stmt = conn.prepare(query).map_err(|e| e.to_string())?;
+    let (compiled_sql, bound_params) = match plan {
+        Some(plan) => compile_read_plan(plan, &registered_schema)?,
+        None => (query.to_string(), Vec::new()),
+    };
+    let mut stmt = conn.prepare(&compiled_sql).map_err(|e| e.to_string())?;
     if !stmt.readonly() {
         return Err("Only read-only SQL statements are permitted".to_string());
     }
     let column_count = stmt.column_count();
     let columns: Vec<String> = (0..column_count).map(|index| stmt.column_name(index).unwrap_or("column").to_string()).collect();
-    let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
+    let mut rows = stmt.query(rusqlite::params_from_iter(bound_params)).map_err(|e| e.to_string())?;
     let mut records = Vec::new();
     while let Some(row) = rows.next().map_err(|e| e.to_string())? {
         if records.len() >= MAX_RESULT_ROWS {
@@ -356,4 +374,165 @@ fn execute_sql_inner(query: &str, db: &Db, owner_id: Option<&str>) -> Result<Val
         },
         "error": Value::Null
     }))
+}
+
+
+fn plan_object<'a>(value: &'a Value, allowed: &[&str], required: &[&str]) -> Result<&'a serde_json::Map<String, Value>, String> {
+    let object = value.as_object().ok_or("Invalid read-plan object")?;
+    if object.keys().any(|key| !allowed.contains(&key.as_str()))
+        || required.iter().any(|key| !object.contains_key(*key)) {
+        return Err("Invalid read-plan object".into());
+    }
+    Ok(object)
+}
+
+fn plan_list(value: Option<&Value>, max: usize, required: bool) -> Result<&[Value], String> {
+    let items = match value {
+        None if !required => &[][..],
+        Some(value) => value.as_array().ok_or("Invalid read-plan list")?.as_slice(),
+        None => return Err("Missing read-plan list".into()),
+    };
+    if items.len() > max || (required && items.is_empty()) {
+        return Err("Invalid read-plan list".into());
+    }
+    Ok(items)
+}
+
+fn plan_identifier(name: &str) -> Result<String, String> {
+    if name.is_empty() || name.contains('\0') {
+        return Err("Invalid schema identifier".into());
+    }
+    Ok(format!("\"{}\"", name.replace('"', "\"\"")))
+}
+
+fn plan_column(value: &Value, available: &[String]) -> Result<String, String> {
+    let name = value.as_str().filter(|name| available.iter().any(|col| col == name))
+        .ok_or("Unknown or unauthorized column")?;
+    plan_identifier(name)
+}
+
+fn plan_scalar(value: &Value) -> Result<rusqlite::types::Value, String> {
+    use rusqlite::types::Value as SqlValue;
+    match value {
+        Value::Null => Ok(SqlValue::Null),
+        Value::Bool(value) => Ok(SqlValue::Integer(i64::from(*value))),
+        Value::Number(value) if value.is_i64() => Ok(SqlValue::Integer(value.as_i64().unwrap())),
+        Value::Number(value) if value.is_f64() => value.as_f64().filter(|v| v.is_finite())
+            .map(SqlValue::Real).ok_or("Unsupported numeric filter value".into()),
+        Value::String(value) if value.len() <= 16_384 => Ok(SqlValue::Text(value.clone())),
+        _ => Err("Unsupported or oversized filter value".into()),
+    }
+}
+
+fn compile_read_plan(plan: &Value, schema: &HashMap<String, Vec<String>>) -> Result<(String, Vec<rusqlite::types::Value>), String> {
+    let plan = plan_object(plan, &["table", "columns", "filters", "order_by", "limit"], &["table", "columns"])?;
+    let table = plan["table"].as_str().ok_or("Unknown or unauthorized dataset")?;
+    let available = schema.get(table).ok_or("Unknown or unauthorized dataset")?;
+    let columns = plan_list(plan.get("columns"), 128, true)?;
+    let projections = columns.iter().map(|value| plan_column(value, available)).collect::<Result<Vec<_>, _>>()?;
+    if projections.iter().collect::<HashSet<_>>().len() != projections.len() {
+        return Err("Duplicate selected column".into());
+    }
+    let mut sql = format!("SELECT {} FROM {}", projections.join(", "), plan_identifier(table)?);
+    let mut parameters = Vec::new();
+    let mut predicates = Vec::new();
+    for item in plan_list(plan.get("filters"), 32, false)? {
+        let item = plan_object(item, &["column", "op", "value"], &["column", "op", "value"])?;
+        let column = plan_column(&item["column"], available)?;
+        let op = match item["op"].as_str() {
+            Some("eq") => "=",
+            Some("ne") => "<>",
+            Some("lt") => "<",
+            Some("le") => "<=",
+            Some("gt") => ">",
+            Some("ge") => ">=",
+            _ => return Err("Unsupported filter operator".into()),
+        };
+        let value = plan_scalar(&item["value"])?;
+        if value == rusqlite::types::Value::Null {
+            let null_op = match op {
+                "=" => "IS NULL",
+                "<>" => "IS NOT NULL",
+                _ => return Err("Invalid null comparison".into()),
+            };
+            predicates.push(format!("{column} {null_op}"));
+        } else {
+            predicates.push(format!("{column} {op} ?"));
+            parameters.push(value);
+        }
+    }
+    if !predicates.is_empty() {
+        sql.push_str(" WHERE ");
+        sql.push_str(&predicates.join(" AND "));
+    }
+    let mut ordering = Vec::new();
+    for item in plan_list(plan.get("order_by"), 16, false)? {
+        let item = plan_object(item, &["column", "direction"], &["column", "direction"])?;
+        let column = plan_column(&item["column"], available)?;
+        let direction = match item["direction"].as_str() {
+            Some("asc") => "ASC",
+            Some("desc") => "DESC",
+            _ => return Err("Unsupported sort direction".into()),
+        };
+        ordering.push(format!("{column} {direction}"));
+    }
+    if !ordering.is_empty() {
+        sql.push_str(" ORDER BY ");
+        sql.push_str(&ordering.join(", "));
+    }
+    let limit = match plan.get("limit") {
+        None => MAX_RESULT_ROWS as i64,
+        Some(value) => value.as_i64().filter(|n| (1..=MAX_RESULT_ROWS as i64).contains(n))
+            .ok_or("Invalid read-plan limit")?,
+    };
+    sql.push_str(" LIMIT ?");
+    parameters.push(rusqlite::types::Value::Integer(limit));
+    Ok((sql, parameters))
+}
+
+#[cfg(test)]
+mod restricted_read_plan_tests {
+    use super::*;
+
+    #[test]
+    fn executes_bound_plan_against_real_sqlite() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE orders (name TEXT, amount INTEGER); INSERT INTO orders VALUES ('a',5),('b',9);").unwrap();
+        let schema = HashMap::from([("orders".into(), vec!["name".into(), "amount".into()])]);
+        let (sql, params) = compile_read_plan(&json!({"table":"orders","columns":["name"],"filters":[{"column":"amount","op":"ge","value":5}],"order_by":[{"column":"amount","direction":"desc"}],"limit":1}), &schema).unwrap();
+        let result: String = conn.query_row(&sql, rusqlite::params_from_iter(params), |row| row.get(0)).unwrap();
+        assert_eq!(result, "b");
+    }
+
+    #[test]
+    fn rejects_unknown_tables_columns_and_unsupported_nodes() {
+        let schema = HashMap::from([("orders".into(), vec!["name".into()])]);
+        for plan in [
+            json!({"table":"private","columns":["name"]}),
+            json!({"table":"orders","columns":["unknown"]}),
+            json!({"table":"orders","columns":["name","name"]}),
+            json!({"table":"orders","columns":[]}),
+            json!({"table":"orders","columns":["name"],"limit":true}),
+            json!({"table":"orders","columns":["name"],"limit":10001}),
+            json!({"table":"orders","columns":["name"],"extra":"unexpected"}),
+            json!({"table":"orders","columns":["name"],"filters":[{"column":"name","op":"unknown","value":"x"}]}),
+            json!({"table":"orders","columns":["name"],"filters":[{"column":"name","op":"eq","value":{"x":1}}]}),
+            json!({"table":"orders","columns":["name"],"order_by":[{"column":"name","direction":"unknown"}]}),
+            json!({"table":"orders","columns":["name"],"filters":[{"column":"name","op":"lt","value":null}]}),
+        ] {
+            assert!(compile_read_plan(&plan, &schema).is_err(), "{plan}");
+        }
+    }
+
+    #[test]
+    fn quotes_schema_identifiers_and_binds_text() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute("CREATE TABLE \"report\"\"2026\" (name TEXT)", []).unwrap();
+        conn.execute("INSERT INTO \"report\"\"2026\" VALUES (?)", ["O'Reilly"]).unwrap();
+        let schema = HashMap::from([("report\"2026".into(), vec!["name".into()])]);
+        let (sql, params) = compile_read_plan(&json!({"table":"report\"2026","columns":["name"],"filters":[{"column":"name","op":"eq","value":"O'Reilly"}]}), &schema).unwrap();
+        assert!(!sql.contains("O'Reilly"));
+        let result: String = conn.query_row(&sql, rusqlite::params_from_iter(params), |row| row.get(0)).unwrap();
+        assert_eq!(result, "O'Reilly");
+    }
 }
