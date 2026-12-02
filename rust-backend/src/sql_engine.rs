@@ -590,4 +590,32 @@ mod restricted_read_plan_tests {
         let result: String = conn.query_row(&sql, rusqlite::params_from_iter(params), |row| row.get(0)).unwrap();
         assert_eq!(result, "O'Reilly");
     }
+    #[test]
+    fn joins_grouped_aggregates_over_authorized_tables() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE customers(id INTEGER, region TEXT); CREATE TABLE orders(customer_id INTEGER, amount INTEGER); INSERT INTO customers VALUES (1,'north'),(2,'south'); INSERT INTO orders VALUES (1,8),(1,12),(2,3);").unwrap();
+        let schema = HashMap::from([("customers".into(), vec!["id".into(),"region".into()]),("orders".into(),vec!["customer_id".into(),"amount".into()])]);
+        let plan = json!({"table":"customers","columns":["region"],"joins":[{"table":"orders","kind":"inner","left":"id","right":{"table":"orders","column":"customer_id"}}],"aggregates":[{"fn":"sum","column":{"table":"orders","column":"amount"},"as":"total"},{"fn":"count","as":"n"}],"group_by":["region"],"order_by":[{"column":"total","direction":"desc"}]});
+        let (sql, params) = compile_read_plan(&plan, &schema).unwrap();
+        let mut stmt = conn.prepare(&sql).unwrap();
+        let rows: Vec<(String,i64,i64)> = stmt.query_map(rusqlite::params_from_iter(params), |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?))).unwrap().collect::<Result<_,_>>().unwrap();
+        assert_eq!(rows, vec![("north".into(),20,2),("south".into(),3,1)]);
+        let restricted = HashMap::from([("customers".into(),vec!["id".into(),"region".into()])]);
+        assert!(compile_read_plan(&plan, &restricted).is_err());
+    }
+
+    #[test]
+    fn aggregate_only_and_invalid_grouping() {
+        let schema = HashMap::from([("orders".into(),vec!["amount".into(),"region".into()])]);
+        let plan = json!({"table":"orders","columns":[],"aggregates":[{"fn":"count","as":"n"}]});
+        let (sql, params) = compile_read_plan(&plan,&schema).unwrap();
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE orders(amount INTEGER, region TEXT); INSERT INTO orders VALUES (1,'a'),(2,'b');").unwrap();
+        assert_eq!(conn.query_row(&sql,rusqlite::params_from_iter(params),|r|r.get::<_,i64>(0)).unwrap(),2);
+        let mut invalid = plan.clone(); invalid["columns"] = json!(["region"]);
+        assert!(compile_read_plan(&invalid,&schema).is_err());
+        invalid = plan; invalid["aggregates"] = json!([{"fn":"sum","as":"n"}]);
+        assert!(compile_read_plan(&invalid,&schema).is_err());
+    }
+
 }
