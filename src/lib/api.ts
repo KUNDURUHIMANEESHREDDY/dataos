@@ -24,6 +24,14 @@ async function apiFetch(path: string, options?: RequestInit): Promise<any> {
   return res.json();
 }
 
+export type ReadPlan = {
+  table: string;
+  columns: string[];
+  filters?: { column: string; op: "eq" | "ne" | "lt" | "le" | "gt" | "ge"; value: string | number | boolean | null }[];
+  order_by?: { column: string; direction: "asc" | "desc" }[];
+  limit?: number;
+};
+
 export const api = {
   authMe: () => apiFetch("/api/auth/me"),
   login: (login: string, password: string) =>
@@ -88,8 +96,8 @@ export const api = {
   why: (id: string) => apiFetch(`/api/objects/${id}/why`),
   impact: (id: string) => apiFetch(`/api/objects/${id}/impact`),
 
-  executeSQL: (query: string) =>
-    apiFetch("/api/compute/sql", { method: "POST", body: JSON.stringify({ query }) }),
+  executeReadPlan: (plan: ReadPlan) =>
+    apiFetch("/api/compute/read-plan", { method: "POST", body: JSON.stringify(plan) }),
 
   executePython: (code: string, inputIds?: string[]) =>
     apiFetch("/api/compute/python", {
