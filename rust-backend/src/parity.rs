@@ -1437,6 +1437,17 @@ fn py_str_short(value: &Value) -> String {
     py_repr(value).chars().take(60).collect()
 }
 
+pub(crate) async fn pipeline_read_plan(
+    state: State<AppState>,
+    user: Extension<CurrentUser>,
+    Json(request): Json<ResearchPipelineRequest>,
+) -> Result<Json<Value>, ApiError> {
+    if request.read_plan.is_none() || !request.analysis_sql_or_python.is_empty() {
+        return Err(ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "A structured read plan is required"));
+    }
+    pipeline_research(state, user, Json(request)).await
+}
+
 pub(crate) async fn pipeline_research(
     State(state): State<AppState>,
     Extension(CurrentUser(user)): Extension<CurrentUser>,
