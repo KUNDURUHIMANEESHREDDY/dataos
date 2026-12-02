@@ -67,3 +67,23 @@ def test_read_plan_requires_identity_and_capability(scoped_client):
     plan = {"table": "public_dataset", "columns": ["value"]}
     assert client.post("/api/compute/read-plan", json=plan).status_code == 401
     assert client.post("/api/compute/read-plan", json=plan, headers=viewer).status_code == 403
+
+
+def test_agent_read_plan_uses_user_scope_and_rejects_legacy_sql(scoped_client):
+    client, alice, _, viewer = scoped_client
+
+    def invoke(params, headers=None, agent="agent_analysis"):
+        return client.post("/api/agents/execute", json={
+            "agent_id": agent, "capability": "query_sql", "params": params,
+        }, headers=headers)
+
+    plan = {"table": "shared_with_alice", "columns": ["value"]}
+    response = invoke({"read_plan": plan}, alice)
+    assert response.status_code == 200, response.text
+    assert response.json()["output"]["rows"] == [{"value": "shared_with_alice"}]
+    assert invoke({"read_plan": {**plan, "table": "bob_private"}}, alice).status_code == 422
+    assert invoke({"query": "SELECT 1"}, alice).status_code == 422
+    assert invoke({"read_plan": plan, "query": "SELECT 1"}, alice).status_code == 422
+    assert invoke({"read_plan": plan}, viewer).status_code == 403
+    assert invoke({"read_plan": plan}).status_code == 401
+    assert invoke({"read_plan": plan}, alice, agent="agent_report").status_code == 403
