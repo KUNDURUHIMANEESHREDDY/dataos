@@ -855,6 +855,7 @@ fn build_router(state: AppState) -> Router {
         .route("/api/sharing/verify_token", post(parity::sharing_verify_token))
         .route("/api/workflows/execute", post(parity::workflows_execute))
         .route("/api/agents/pipeline/research", post(parity::pipeline_research))
+        .route("/api/agents/pipeline/read-plan", post(parity::pipeline_read_plan))
         .route("/api/agents/execute", post(parity::agents_execute))
         .route("/api/knowledge/query", post(parity::knowledge_query))
         .route("/api/search/", get(search))
