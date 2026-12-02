@@ -98,8 +98,12 @@ class MultiAgentPipeline:
         self,
         goal_prompt: str,
         target_dataset_id: str,
-        analysis_sql_or_python: str,
-        quality_rules: Optional[List[Dict[str, Any]]] = None
+        analysis_sql_or_python: str = "",
+        quality_rules: Optional[List[Dict[str, Any]]] = None,
+        *,
+        read_plan: Optional[Dict[str, Any]] = None,
+        authorized_table_objects: Optional[List[DataObject]] = None,
+        query_principal: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Executes complete 4-stage sequential Multi-Agent pipeline:
@@ -108,6 +112,23 @@ class MultiAgentPipeline:
         Stage 3: Quality Agent evaluates data quality assertions.
         Stage 4: Report Agent synthesizes verified findings into a first-class Grounded Report DataObject.
         """
+        if read_plan is not None:
+            if analysis_sql_or_python or authorized_table_objects is None or not query_principal:
+                raise PermissionError("Explicit authorized dataset scope and principal required")
+            # The report and quality stages have a single target. Until their
+            # provenance supports multiple sources, this route accepts only a
+            # plan over that target; general joins use the read-plan endpoint.
+            scoped = [obj for obj in authorized_table_objects if obj.id == target_dataset_id]
+            if len(scoped) != 1 or read_plan.get("joins"):
+                raise PermissionError("Research plan must be scoped to its authorized target")
+            if read_plan.get("table") != f"tbl_{target_dataset_id[:8]}":
+                raise ValueError("Research plan must use the target dataset ID alias")
+            verified_compute = self.analysis_agent.execute_capability(
+                Capability.QUERY_SQL, {"read_plan": read_plan},
+                authorized_table_objects=scoped, query_principal=query_principal,
+            )
+            if not verified_compute.get("success"):
+                raise ValueError("Invalid or unauthorized research read plan")
         pipeline_id = f"pipeline_{uuid.uuid4().hex[:8]}"
         start_time = time.time()
         pipeline_trace = {
@@ -120,10 +141,14 @@ class MultiAgentPipeline:
         # STAGE 1: RESEARCH AGENT
         # ---------------------------------------------------------------------
         s1_start = time.time()
-        search_res = self.research_agent.execute_capability(
-            Capability.SEARCH,
-            {"query": goal_prompt, "limit": 5}
-        )
+        if read_plan is not None:
+            # Do not search global storage on behalf of a scoped caller.
+            search_res = {"output": [{"id": target_dataset_id}]}
+        else:
+            search_res = self.research_agent.execute_capability(
+                Capability.SEARCH,
+                {"query": goal_prompt, "limit": 5}
+            )
         s1_duration = round((time.time() - s1_start) * 1000.0, 2)
         pipeline_trace["stages"].append({
             "stage": 1,
@@ -137,7 +162,9 @@ class MultiAgentPipeline:
         # STAGE 2: ANALYSIS AGENT
         # ---------------------------------------------------------------------
         s2_start = time.time()
-        if analysis_sql_or_python.strip().upper().startswith("SELECT"):
+        if read_plan is not None:
+            compute_res = verified_compute
+        elif analysis_sql_or_python.strip().upper().startswith("SELECT"): 
             compute_res = self.analysis_agent.execute_capability(
                 Capability.QUERY_SQL,
                 {"query": analysis_sql_or_python}
@@ -174,6 +201,8 @@ class MultiAgentPipeline:
         rules = quality_rules or [{"type": "row_count_min", "min_rows": 1}]
         if df is not None:
             quality_report_obj = DataQualityEngine.evaluate_rules(df, rules, target_object_id=target_dataset_id)
+            if read_plan is not None:
+                quality_report_obj.permissions = {"owner": query_principal, "read": [query_principal], "write": [query_principal]}
             self.storage.save_object(quality_report_obj)
             quality_status = quality_report_obj.properties["overall_pass"]
         else:
@@ -237,6 +266,8 @@ class MultiAgentPipeline:
             },
             source=f"dataos://pipeline/{pipeline_id}/report"
         )
+        if read_plan is not None:
+            report_obj.permissions = {"owner": query_principal, "read": [query_principal], "write": [query_principal]}
         self.storage.save_object(report_obj)
 
         # Link report -> derived_from -> dataset
