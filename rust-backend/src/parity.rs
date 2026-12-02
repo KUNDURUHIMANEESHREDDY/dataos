@@ -2426,17 +2426,20 @@ pub(crate) async fn agents_execute(
             })))
         }
         "query_sql" => {
-            let query = params.get("query").and_then(Value::as_str).unwrap_or("");
-            if query.trim().is_empty() {
-                return Err(ApiError::new(StatusCode::BAD_REQUEST, "params.query is required for query_sql"));
+            let user = user.as_ref().ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "Authenticated user required"))?;
+            if request.agent_id != "agent_analysis" || !crate::auth::role_capabilities(&user.role).contains(&"query_sql") {
+                return Err(ApiError::new(StatusCode::FORBIDDEN, "Query capability required"));
             }
+            let plan = params.as_object()
+                .filter(|object| object.len() == 1)
+                .and_then(|object| object.get("read_plan"))
+                .ok_or_else(|| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "A structured read_plan is required"))?;
+            let result = sql_engine::execute_read_plan(plan, &state.db, &user.id, user.role == "admin")
+                .map_err(|_| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "Invalid or unauthorized read plan"))?;
             Ok(Json(json!({
                 "agent_id": request.agent_id,
                 "capability": request.capability,
-                "result": match user.as_ref().filter(|user| user.role != "admin") {
-                    Some(user) => sql_engine::execute_sql_for_owner(query, &state.db, &user.id),
-                    None => sql_engine::execute_sql(query, &state.db),
-                },
+                "result": result,
                 "runtime": "rust-deterministic"
             })))
         }
