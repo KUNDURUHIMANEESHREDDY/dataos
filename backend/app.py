@@ -859,6 +859,38 @@ async def run_multi_agent_pipeline_api(req: MultiAgentPipelineRequest):
     return res
 
 
+class ResearchReadPlanRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    goal_prompt: str = Field(min_length=1, max_length=2000)
+    target_dataset_id: str = Field(min_length=1, max_length=128)
+    read_plan: Dict[str, Any]
+    quality_rules: Optional[List[Dict[str, Any]]] = None
+
+
+@app.post("/api/agents/pipeline/read-plan", summary="Run authenticated structured research pipeline")
+async def run_research_read_plan(
+    req: ResearchReadPlanRequest,
+    current_user: User = Depends(require_capability(Capability.EXECUTE_WORKFLOW.value)),
+):
+    if not current_user.has_capability(Capability.QUERY_SQL.value):
+        raise HTTPException(status_code=403, detail="Query capability required")
+    if len(json.dumps(req.read_plan, ensure_ascii=False).encode("utf-8")) > 64 * 1024:
+        raise HTTPException(status_code=413, detail="Read plan exceeds byte limit")
+    def execute():
+        target = dataos.storage.get_object(req.target_dataset_id)
+        if target is None or target.type != ObjectType.DATASET.value or not _dataset_readable_by(target, current_user):
+            raise HTTPException(status_code=404, detail="Dataset not found")
+        try:
+            return dataos.multi_agent.run_end_to_end_research_pipeline(
+                goal_prompt=req.goal_prompt, target_dataset_id=target.id,
+                read_plan=req.read_plan, authorized_table_objects=[target],
+                query_principal=current_user.id, quality_rules=req.quality_rules,
+            )
+        except (ValueError, PermissionError) as exc:
+            raise HTTPException(status_code=422, detail="Invalid or unauthorized research read plan") from exc
+    return await run_in_threadpool(execute)
+
+
 @app.get("/api/recommendations/connections/{object_id}", summary="Graph Recommendation & Missing Link Discovery (Rule #57)")
 async def recommend_connections_api(
     object_id: str,
