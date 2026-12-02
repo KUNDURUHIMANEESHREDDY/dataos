@@ -218,7 +218,7 @@ fn execute_sql_scoped(query: &str, db: &Db, owner_id: Option<&str>) -> Value {
         });
     }
 
-    match execute_sql_inner(query, db, owner_id, None) {
+    match execute_sql_inner(query, db, owner_id, None, None) {
         Ok(value) => value,
         Err(error) => json!({
             "success": false,
@@ -243,12 +243,28 @@ pub fn execute_read_plan(plan: &Value, db: &Db, principal_id: &str, is_admin: bo
     if plan.to_string().len() > MAX_QUERY_BYTES {
         return Err("Read plan exceeds byte limit".into());
     }
-    execute_sql_inner("", db, if is_admin { None } else { Some(principal_id) }, Some(plan))
+    execute_sql_inner("", db, if is_admin { None } else { Some(principal_id) }, Some(plan), None)
 }
 
-fn execute_sql_inner(query: &str, db: &Db, owner_id: Option<&str>, plan: Option<&Value>) -> Result<Value, String> {
+pub fn execute_dataset_read_plan(plan: &Value, db: &Db, principal_id: &str, is_admin: bool, target_id: &str) -> Result<Value, String> {
+    if principal_id.trim().is_empty() || plan.to_string().len() > MAX_QUERY_BYTES {
+        return Err("Invalid read plan or principal".into());
+    }
+    if !db.can_read_object(target_id, principal_id, is_admin)? {
+        return Err("Dataset not found".into());
+    }
+    execute_sql_inner("", db, if is_admin { None } else { Some(principal_id) }, Some(plan), Some(target_id))
+}
+
+fn execute_sql_inner(query: &str, db: &Db, owner_id: Option<&str>, plan: Option<&Value>, target_id: Option<&str>) -> Result<Value, String> {
     let start = std::time::Instant::now();
-    let datasets = if let Some(owner_id) = owner_id {
+    let datasets = if let Some(target_id) = target_id {
+        let object = db.get_object(target_id)?.ok_or("Dataset not found")?;
+        if object.get("type").and_then(Value::as_str) != Some("dataset") {
+            return Err("Dataset not found".into());
+        }
+        vec![object]
+    } else if let Some(owner_id) = owner_id {
         db.list_objects_readable(owner_id, Some("dataset"), None, 100, 0)?
     } else {
         db.list_objects(Some("dataset"), None, 100, 0)?
