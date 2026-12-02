@@ -1482,3 +1482,38 @@ async fn sql_does_not_register_datasets_unreadable_by_principal() {
     );
 }
 
+
+
+#[tokio::test]
+async fn structured_read_plan_enforces_principal_and_capability() {
+    let (app, db) = test_app();
+    let owner = register(&app, &db, "operator").await;
+    let reader = register(&app, &db, "analyst").await;
+    let viewer = register(&app, &db, "viewer").await;
+    let owner_id = crate::auth::decode_token(&owner).unwrap().sub;
+    let reader_id = crate::auth::decode_token(&reader).unwrap().sub;
+    let private_id = create_dataset(&app, &owner, SAMPLE_CSV).await;
+    let private_table = format!("tbl_{}", &private_id[..8]);
+    let shared_id = create_dataset(&app, &owner, SAMPLE_CSV).await;
+    let mut shared = db.get_object(&shared_id).unwrap().unwrap();
+    shared["permissions"] = json!({"owner": owner_id, "read": [reader_id], "write": [owner_id]});
+    db.save_object(&shared).unwrap();
+    let shared_table = format!("tbl_{}", &shared_id[..8]);
+    let plan = |table: &str| json!({"table":table,"columns":["name"],"order_by":[{"column":"name","direction":"asc"}]});
+    let route = "/api/compute/read-plan";
+    let (status, result) = call(&app, Method::POST, route, Some(plan(&shared_table)), Some(&reader)).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["row_count"], 2);
+    assert!(!result["registered_tables"].as_array().unwrap().iter().any(|v| v.as_str() == Some(private_table.as_str())));
+    for table in [&private_table[..], "missing_table"] {
+        let (status, result) = call(&app, Method::POST, route, Some(plan(table)), Some(&reader)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{result}");
+        assert_eq!(result["detail"], "Invalid or unauthorized read plan");
+    }
+    let (status, result) = call(&app, Method::POST, route, Some(plan(&private_table)), Some(&owner)).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let (status, _) = call(&app, Method::POST, route, Some(plan(&shared_table)), None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = call(&app, Method::POST, route, Some(plan(&shared_table)), Some(&viewer)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
