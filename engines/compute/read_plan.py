@@ -52,29 +52,90 @@ def _scalar(value: Any) -> Any:
 def compile_read_plan(
     plan: Any, authorized_schema: Mapping[str, Sequence[str]],
 ) -> tuple[str, tuple[Any, ...]]:
-    """Return generated SQL and bound parameters; reject every unknown AST node."""
-    plan = _keys(plan, {"table", "columns", "filters", "order_by", "limit"},
-                 {"table", "columns"})
+    """Compile projections, equality joins and grouped aggregates over authorized tables."""
+    plan = _keys(plan, {"table", "columns", "filters", "order_by", "limit",
+                        "joins", "aggregates", "group_by"}, {"table", "columns"})
     table = plan["table"]
     if not isinstance(table, str) or table not in authorized_schema:
         raise ValueError("Unknown or unauthorized dataset")
-    available = authorized_schema[table]
+    active = {table}
 
-    def column(name: Any) -> str:
-        if not isinstance(name, str) or name not in available:
+    def column(ref: Any) -> tuple[str, str]:
+        if isinstance(ref, str):
+            owner, name = table, ref
+        else:
+            ref = _keys(ref, {"table", "column"}, {"table", "column"})
+            owner, name = ref["table"], ref["column"]
+        if (not isinstance(owner, str) or owner not in active
+                or not isinstance(name, str) or name not in authorized_schema[owner]):
             raise ValueError("Unknown or unauthorized column")
-        return _identifier(name)
+        return owner, name
 
-    names = _list(plan["columns"], MAX_COLUMNS, required=True)
-    projections = [column(name) for name in names]
-    if len(set(projections)) != len(projections):
-        raise ValueError("Duplicate selected column")
-    sql = ["SELECT " + ", ".join(projections), "FROM " + _identifier(table)]
+    def qualified(ref: tuple[str, str]) -> str:
+        return ".".join(_identifier(part) for part in ref)
+
+    joins = []
+    for item in _list(plan.get("joins", []), 4):
+        item = _keys(item, {"table", "kind", "left", "right"}, {"table", "kind", "left", "right"})
+        target = item["table"]
+        kind = item["kind"]
+        if (not isinstance(target, str) or target not in authorized_schema or target in active
+                or not isinstance(kind, str) or kind not in {"inner", "left"}):
+            raise ValueError("Invalid or unauthorized join")
+        left = column(item["left"])
+        active.add(target)
+        right = column(item["right"])
+        if right[0] != target:
+            raise ValueError("Join must connect a new table to an existing table")
+        joins.append(("INNER JOIN" if kind == "inner" else "LEFT JOIN")
+                     + " " + _identifier(target) + " ON "
+                     + qualified(left) + " = " + qualified(right))
+
+    selected = [column(ref) for ref in _list(plan["columns"], MAX_COLUMNS)]
+    aggregates = _list(plan.get("aggregates", []), 32)
+    groups = [column(ref) for ref in _list(plan.get("group_by", []), 32)]
+    if not selected and not aggregates:
+        raise ValueError("At least one projection required")
+    if len(set(groups)) != len(groups):
+        raise ValueError("Duplicate grouping column")
+    if aggregates or groups:
+        if set(selected) != set(groups):
+            raise ValueError("Nonaggregate projections must exactly match grouping columns")
+
+    output_names = set()
+    projections = []
+    def reserve(name: str) -> None:
+        if name.lower() in output_names:
+            raise ValueError("Duplicate selected column")
+        output_names.add(name.lower())
+
+    for ref in selected:
+        reserve(ref[1])
+        projections.append(qualified(ref))
+    aggregate_aliases = set()
+    for item in aggregates:
+        item = _keys(item, {"fn", "column", "as"}, {"fn", "as"})
+        fn, alias = item["fn"], item["as"]
+        if not isinstance(fn, str) or fn not in {"count", "sum", "avg", "min", "max"}:
+            raise ValueError("Unsupported aggregate")
+        if not isinstance(alias, str) or not alias or len(alias.encode("utf-8")) > 128:
+            raise ValueError("Invalid aggregate alias")
+        reserve(alias)
+        aggregate_aliases.add(alias)
+        if "column" not in item:
+            if fn != "count":
+                raise ValueError("Aggregate requires a column")
+            expression = "*"
+        else:
+            expression = qualified(column(item["column"]))
+        projections.append(fn.upper() + "(" + expression + ") AS " + _identifier(alias))
+
+    sql = ["SELECT " + ", ".join(projections), "FROM " + _identifier(table), *joins]
     params: list[Any] = []
     predicates = []
     for item in _list(plan.get("filters", []), MAX_FILTERS):
         item = _keys(item, {"column", "op", "value"}, {"column", "op", "value"})
-        field = column(item["column"])
+        field = qualified(column(item["column"]))
         operator = item["op"]
         if not isinstance(operator, str) or operator not in _OPERATORS:
             raise ValueError("Unsupported filter operator")
@@ -88,6 +149,8 @@ def compile_read_plan(
             params.append(value)
     if predicates:
         sql.append("WHERE " + " AND ".join(predicates))
+    if groups:
+        sql.append("GROUP BY " + ", ".join(qualified(ref) for ref in groups))
 
     ordering = []
     for item in _list(plan.get("order_by", []), MAX_ORDER):
@@ -95,7 +158,15 @@ def compile_read_plan(
         direction = item["direction"]
         if not isinstance(direction, str) or direction not in _DIRECTIONS:
             raise ValueError("Unsupported sort direction")
-        ordering.append(column(item["column"]) + " " + _DIRECTIONS[direction])
+        key = item["column"]
+        if isinstance(key, str) and key in aggregate_aliases:
+            expression = _identifier(key)
+        else:
+            ref = column(key)
+            if (aggregates or groups) and ref not in groups:
+                raise ValueError("Cannot sort aggregate results by ungrouped column")
+            expression = qualified(ref)
+        ordering.append(expression + " " + _DIRECTIONS[direction])
     if ordering:
         sql.append("ORDER BY " + ", ".join(ordering))
     limit = plan.get("limit", MAX_ROWS)
