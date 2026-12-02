@@ -24,11 +24,15 @@ async function apiFetch(path: string, options?: RequestInit): Promise<any> {
   return res.json();
 }
 
+export type ColumnRef = string | { table: string; column: string };
 export type ReadPlan = {
   table: string;
-  columns: string[];
-  filters?: { column: string; op: "eq" | "ne" | "lt" | "le" | "gt" | "ge"; value: string | number | boolean | null }[];
-  order_by?: { column: string; direction: "asc" | "desc" }[];
+  columns: ColumnRef[];
+  joins?: { table: string; kind: "inner" | "left"; left: ColumnRef; right: ColumnRef }[];
+  aggregates?: { fn: "count" | "sum" | "avg" | "min" | "max"; column?: ColumnRef; as: string }[];
+  group_by?: ColumnRef[];
+  filters?: { column: ColumnRef; op: "eq" | "ne" | "lt" | "le" | "gt" | "ge"; value: string | number | boolean | null }[];
+  order_by?: { column: ColumnRef; direction: "asc" | "desc" }[];
   limit?: number;
 };
 
