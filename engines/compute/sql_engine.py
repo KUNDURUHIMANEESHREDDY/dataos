@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import datetime
 import io
+import json
 import os
 import sqlite3
 import time
@@ -93,7 +94,9 @@ class SQLExecutionEngine:
         table_objects: Optional[List[DataObject]] = None,
         agent_or_user: str = "system",
     ) -> Dict[str, Any]:
-        return self._execute(sql_query, table_objects, agent_or_user, structured=False)
+        # Compatibility entrypoint rejects text without reaching the database.
+        # Even a dict supplied to this obsolete method cannot authorize a scope.
+        return self._execute(sql_query if isinstance(sql_query, str) else "", None, agent_or_user)
 
     def execute_read_plan(
         self,
@@ -109,15 +112,13 @@ class SQLExecutionEngine:
         """
         if not isinstance(authorized_table_objects, list) or not isinstance(agent_or_user, str) or not agent_or_user.strip():
             raise ValueError("An explicit authorized dataset list and principal are required")
-        return self._execute(plan, authorized_table_objects, agent_or_user, structured=True)
+        return self._execute(plan, authorized_table_objects, agent_or_user)
 
     def _execute(
         self,
         sql_query: Any,
         table_objects: Optional[List[DataObject]],
         agent_or_user: str,
-        *,
-        structured: bool,
     ) -> Dict[str, Any]:
         """
         Execute one bounded, read-only SQL query against tabular DataObjects.
@@ -138,21 +139,14 @@ class SQLExecutionEngine:
         ambiguous_table_names: List[str] = []
 
         try:
-            if not structured:
-                if not isinstance(sql_query, str) or not sql_query.strip():
-                    raise ValueError("SQL query must be a non-empty string")
-                if len(sql_query.encode("utf-8")) > self.MAX_QUERY_BYTES:
-                    raise ValueError(
-                        f"SQL query exceeds the {self.MAX_QUERY_BYTES}-byte limit"
-                    )
-
+            if isinstance(sql_query, str) and len(sql_query.encode("utf-8")) > self.MAX_QUERY_BYTES:
+                raise ValueError(f"SQL query exceeds the {self.MAX_QUERY_BYTES}-byte limit")
+            if not isinstance(sql_query, dict):
+                raise ValueError("SQL text is not supported; use a structured read plan")
+            if len(json.dumps(sql_query, ensure_ascii=False, allow_nan=False).encode("utf-8")) > self.MAX_QUERY_BYTES:
+                raise ValueError(f"Read plan exceeds the {self.MAX_QUERY_BYTES}-byte limit")
             if table_objects is None:
-                if structured:
-                    raise ValueError("Authorized dataset scope required")
-                table_objects = self.storage.list_objects(
-                    object_type=ObjectType.DATASET.value,
-                    limit=100,
-                )
+                raise ValueError("Authorized dataset scope required")
 
             prepared_datasets = []
             alias_owners: Dict[str, set[str]] = {}
@@ -241,12 +235,8 @@ class SQLExecutionEngine:
                 1_000,
             )
 
-            if structured:
-                compiled_sql, bound_params = compile_read_plan(sql_query, registered_schema)
-                cursor = conn.execute(compiled_sql, bound_params)
-            else:
-                # Legacy callers are not migrated yet; keep the security issue open.
-                cursor = conn.execute(sql_query)
+            compiled_sql, bound_params = compile_read_plan(sql_query, registered_schema)
+            cursor = conn.execute(compiled_sql, bound_params)
             if cursor.description is None:
                 raise ValueError("Only read-only SQL queries that return rows are supported")
 
