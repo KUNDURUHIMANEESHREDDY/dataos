@@ -55,14 +55,17 @@ class TestAnalystScenario(unittest.TestCase):
         self.assertIn("amount", profile["columns"])
 
         # 5. Execute SQL Join
-        sql_query = """
-        SELECT c.segment, SUM(o.amount) as total_revenue, COUNT(*) as order_count
-        FROM orders o
-        JOIN customers c ON o.customer_id = c.customer_id
-        GROUP BY c.segment
-        ORDER BY total_revenue DESC;
-        """
-        sql_res = self.dataos.sql(sql_query)
+        segment = {"table": "customers", "column": "segment"}
+        sql_res = self.dataos.read_plan(
+            {"table": "orders", "columns": [segment], "group_by": [segment],
+             "joins": [{"table": "customers", "kind": "inner", "left": "customer_id",
+                        "right": {"table": "customers", "column": "customer_id"}}],
+             "aggregates": [{"fn": "sum", "column": "amount", "as": "total_revenue"},
+                            {"fn": "count", "as": "order_count"}],
+             "order_by": [{"column": "total_revenue", "direction": "desc"}]},
+            authorized_table_objects=[self.dataos.objects.get(orders_id), self.dataos.objects.get(cust_id)],
+            agent_or_user="test-analyst",
+        )
         self.assertTrue(sql_res["success"])
         self.assertEqual(len(sql_res["rows"]), 2)
         enterprise_row = next(r for r in sql_res["rows"] if r["segment"] == "Enterprise")

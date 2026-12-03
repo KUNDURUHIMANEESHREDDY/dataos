@@ -164,11 +164,11 @@
         <div class="grid-2">
           <!-- SQL Engine -->
           <div class="dataos-card">
-            <div class="card-title">SQL Query Engine (In-Memory SQLite)</div>
-            <textarea id="sql-query-input" class="dataos-textarea code-font" rows="5" placeholder="SELECT * FROM students WHERE gpa > 3.5 ORDER BY gpa DESC;"></textarea>
+            <div class="card-title">Restricted Read Plan (In-Memory SQLite)</div>
+            <textarea id="sql-query-input" class="dataos-textarea code-font" rows="5" placeholder='{"table":"students","columns":["name","gpa"],"filters":[{"column":"gpa","op":"gt","value":3.5}],"order_by":[{"column":"gpa","direction":"desc"}],"limit":100}'></textarea>
             <div style="margin-top:0.75rem; display:flex; justify-content:space-between; align-items:center;">
-              <span style="font-size:0.75rem; color:var(--text-muted);">Registered tables: <code>students</code>, <code>dataset</code></span>
-              <button class="dataos-btn" onclick="runSQLQuery()">Execute SQL</button>
+              <span style="font-size:0.75rem; color:var(--text-muted);">Enter a JSON read plan using authorized dataset aliases and columns.</span>
+              <button class="dataos-btn" onclick="runSQLQuery()">Execute read plan</button>
             </div>
             <div id="sql-result-output" style="margin-top:1rem;"></div>
           </div>

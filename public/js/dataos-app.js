@@ -239,11 +239,20 @@ async function runSQLQuery() {
   resultContainer.innerHTML = `<span style="color:var(--text-muted);">Executing query...</span>`;
 
   try {
-    const res = await fetch(`${API_BASE}/api/compute/sql`, {
+    const plan = JSON.parse(query);
+    if (!plan || typeof plan !== "object" || Array.isArray(plan)) {
+      throw new Error("Enter a JSON read-plan object.");
+    }
+    const response = await fetch(`${API_BASE}/api/compute/read-plan`, {
       method: "POST",
+      credentials: "same-origin",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ query: query })
-    }).then(r => r.json());
+      body: JSON.stringify(plan)
+    });
+    const res = await response.json();
+    if (!response.ok) {
+      throw new Error(typeof res.detail === "string" ? res.detail : "Read plan rejected.");
+    }
 
     if (!res.success) {
       resultContainer.innerHTML = `<div style="color:var(--state-error); font-family:var(--font-mono);">Error: ${escapeHtml(res.error)}</div>`;
@@ -268,7 +277,7 @@ async function runSQLQuery() {
     html += `</tbody></table></div>`;
     resultContainer.innerHTML = html;
   } catch (err) {
-    resultContainer.innerHTML = `<div style="color:var(--state-error);">Network error: ${err.message}</div>`;
+    resultContainer.innerHTML = `<div style="color:var(--state-error);">Read plan error: ${escapeHtml(String(err.message))}</div>`;
   }
 }
 

@@ -64,7 +64,7 @@ def capability_for_api_request(method: str, path: str) -> Optional[str]:
     # High-risk execution routes.
     if method == "POST" and path == "/api/compute/python":
         return Capability.COMPUTE_PYTHON.value
-    if method == "POST" and path == "/api/compute/sql":
+    if method == "POST" and path in {"/api/compute/sql", "/api/compute/read-plan"}:
         return Capability.QUERY_SQL.value
     if method == "POST" and path == "/api/python":
         return Capability.COMPUTE_PYTHON.value

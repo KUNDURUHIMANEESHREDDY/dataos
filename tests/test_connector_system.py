@@ -99,7 +99,7 @@ class TestDatabaseConnector(unittest.TestCase):
             "engine": "sqlite",
             "connection_string": f"sqlite:///{self.temp_db}",
         })
-        result = self.connector.execute_query("SELECT name FROM users WHERE age > 26")
+        result = self.connector.execute_read_plan({"table": "users", "columns": ["name"], "filters": [{"column": "age", "op": "gt", "value": 26}]}, authorized_resource_ids=["users"])
         self.assertEqual(len(result["rows"]), 1)
         self.assertEqual(result["rows"][0]["name"], "Alice")
 

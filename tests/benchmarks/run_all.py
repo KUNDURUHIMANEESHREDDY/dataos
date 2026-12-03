@@ -342,32 +342,37 @@ class BenchmarkQueryEngine(unittest.TestCase):
                 content = _read_file(fpath)
                 cls.dos.ingest(content, filename=fname, discover_relations=False)
 
+    def _read(self, plan):
+        datasets = self.dos.storage.list_objects(object_type=ObjectType.DATASET.value, limit=100)
+        result = self.dos.sql_engine.execute_read_plan(plan, authorized_table_objects=datasets, agent_or_user="benchmark")
+        self.assertTrue(result["success"], result["error"])
+        return result
+
     def test_query_latency_select(self):
-        result = benchmark_fn(
-            lambda: self.dos.sql_engine.execute_sql("SELECT * FROM customers_csv")
-        )
-        print(f"\n  [Query] SELECT * customers: {result['median_ms']}ms (p95: {result['p95_ms']}ms)")
+        result = benchmark_fn(lambda: self._read({"table": "customers_csv",
+            "columns": ["customer_id", "name", "email", "region"]}))
+        print(f"\n  [Query] Customer projection: {result['median_ms']}ms (p95: {result['p95_ms']}ms)")
         self.assertLess(result["median_ms"], 100)
 
     def test_query_latency_join(self):
-        result = benchmark_fn(
-            lambda: self.dos.sql_engine.execute_sql(
-                "SELECT c.name, COUNT(o.order_id) as order_count "
-                "FROM customers_csv c "
-                "JOIN orders_csv o ON c.customer_id = o.customer_id "
-                "GROUP BY c.name LIMIT 20"
-            )
-        )
+        result = benchmark_fn(lambda: self._read({
+            "table": "customers_csv", "columns": ["name"], "group_by": ["name"],
+            "joins": [{"table": "orders_csv", "kind": "inner", "left": "customer_id",
+                       "right": {"table": "orders_csv", "column": "customer_id"}}],
+            "aggregates": [{"fn": "count", "column": {"table": "orders_csv", "column": "order_id"}, "as": "order_count"}],
+            "limit": 20,
+        }))
         print(f"  [Query] JOIN + GROUP BY: {result['median_ms']}ms (p95: {result['p95_ms']}ms)")
         self.assertLess(result["median_ms"], 200)
 
     def test_query_latency_aggregation(self):
-        result = benchmark_fn(
-            lambda: self.dos.sql_engine.execute_sql(
-                "SELECT region, COUNT(*) as cnt, AVG(total_amount) as avg_amount "
-                "FROM orders_csv GROUP BY region"
-            )
-        )
+        region = {"table": "customers_csv", "column": "region"}
+        result = benchmark_fn(lambda: self._read({
+            "table": "orders_csv", "columns": [region], "group_by": [region],
+            "joins": [{"table": "customers_csv", "kind": "inner", "left": "customer_id",
+                       "right": {"table": "customers_csv", "column": "customer_id"}}],
+            "aggregates": [{"fn": "count", "as": "cnt"}, {"fn": "avg", "column": "total_amount", "as": "avg_amount"}],
+        }))
         print(f"  [Query] Aggregation: {result['median_ms']}ms (p95: {result['p95_ms']}ms)")
         self.assertLess(result["median_ms"], 100)
 
@@ -596,7 +601,13 @@ class BenchmarkEndToEnd(unittest.TestCase):
             for obj in objects:
                 dos.vector_index.index_object(obj)
             dos.vector_index.search_similar("customer orders", top_k=5)
-            dos.sql_engine.execute_sql("SELECT COUNT(*) FROM customers_csv")
+            datasets = [obj for obj in objects if obj.type == ObjectType.DATASET.value]
+            customers = next(obj for obj in datasets if obj.properties.get("filename") == "customers.csv")
+            result = dos.sql_engine.execute_read_plan(
+                {"table": f"tbl_{customers.id[:8]}", "columns": [], "aggregates": [{"fn": "count", "as": "n"}]},
+                authorized_table_objects=[customers], agent_or_user="benchmark",
+            )
+            self.assertTrue(result["success"], result["error"])
 
         result = benchmark_fn(_pipeline, iterations=5, warmup=1)
         print(f"\n  [E2E] Full pipeline: {result['median_ms']}ms (p95: {result['p95_ms']}ms)")

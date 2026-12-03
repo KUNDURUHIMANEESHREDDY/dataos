@@ -34,7 +34,10 @@ class AgentHarness:
         self,
         capability: Capability,
         params: Dict[str, Any],
-        trace: Optional[AgentExecutionTrace] = None
+        trace: Optional[AgentExecutionTrace] = None,
+        *,
+        authorized_table_objects: Optional[List[DataObject]] = None,
+        query_principal: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Execute a capability if authorized, recording steps into the execution trace."""
         start_time = time.time()
@@ -90,7 +93,22 @@ class AgentHarness:
                 step_output = rel.to_dict()
 
             elif cap_val == Capability.QUERY_SQL.value:
-                step_output = self.sql_engine.execute_sql(params["query"], agent_or_user=f"agent:{self.agent_id}")
+                if "read_plan" in params:
+                    if set(params) != {"read_plan"} or authorized_table_objects is None or not query_principal:
+                        raise PermissionError("An authenticated read-plan scope is required")
+                    scoped = [
+                        obj for obj in authorized_table_objects
+                        if self.policy.can_access_object(obj.id, obj.type, Capability.QUERY_SQL)
+                        and self.policy.can_access_object(obj.id, obj.type, Capability.READ_OBJECT)
+                    ]
+                    step_output = self.sql_engine.execute_read_plan(
+                        params["read_plan"], authorized_table_objects=scoped,
+                        agent_or_user=query_principal,
+                    )
+                    if not step_output.get("success"):
+                        raise ValueError("Invalid or unauthorized read plan")
+                else:
+                    raise ValueError("Structured read plan and authorized scope required")
 
             elif cap_val == Capability.COMPUTE_PYTHON.value:
                 step_output = self.python_sandbox.execute_code(

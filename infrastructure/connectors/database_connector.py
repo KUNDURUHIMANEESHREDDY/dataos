@@ -221,22 +221,50 @@ class DatabaseConnector(BaseConnector):
         )
 
     def execute_query(self, query: str) -> Dict[str, Any]:
-        """Execute an arbitrary read query (read_only=True enforced)."""
-        if not isinstance(query, str) or not query.strip():
-            raise ValueError("Query must be a non-empty SQL string.")
-        if self.read_only and any(kw in query.upper() for kw in ("INSERT", "UPDATE", "DELETE", "DROP", "ALTER", "CREATE")):
-            raise PermissionError("Connector is in read-only mode. Write operations are blocked.")
+        """Retired text interface. No raw statement reaches the database."""
+        raise PermissionError("Raw SQL is retired; use a scoped read plan or read_resource.")
 
-        # Read-only mode is enforced by the database connection itself:
-        # SQLite's authorizer, PostgreSQL read-only transactions, and MySQL's
-        # session transaction mode. The keyword check above is only an early,
-        # user-friendly rejection and is not the security boundary.
+    def execute_read_plan(
+        self, plan: Dict[str, Any], *, authorized_resource_ids: List[str]
+    ) -> Dict[str, Any]:
+        """Compile a read plan over explicitly authorized SQLite catalog tables.
+
+        The trusted connector caller must supply the resource ACL. External
+        PostgreSQL/MySQL catalog reads remain available through read_resource;
+        their structured query dialects are not implemented here.
+        """
+        from engines.compute.read_plan import compile_read_plan
+
+        if self.engine != "sqlite":
+            raise NotImplementedError("Structured connector queries currently support SQLite only.")
+        if not self.read_only:
+            raise PermissionError("Structured queries require a read-only connector.")
+        if (not isinstance(authorized_resource_ids, list)
+                or not 1 <= len(authorized_resource_ids) <= 5
+                or any(not isinstance(name, str) or not name for name in authorized_resource_ids)
+                or len(set(authorized_resource_ids)) != len(authorized_resource_ids)):
+            raise ValueError("Explicit authorized resource scope required.")
+        catalog = {item["id"]: item for item in self.list_resources()
+                   if item["type"] == "table" and not item["id"].lower().startswith("sqlite_")}
+        if any(name not in catalog for name in authorized_resource_ids):
+            raise PermissionError("Unknown or unauthorized resource.")
         conn = self._get_connection()
+        schema = {}
         cursor = conn.cursor()
-        cursor.execute(query)
-        columns = [desc[0] for desc in cursor.description] if cursor.description else []
-        rows = [dict(zip(columns, row)) for row in cursor.fetchall()]
-        return {"columns": columns, "rows": rows, "row_count": len(rows)}
+        try:
+            for resource_id in authorized_resource_ids:
+                table_sql = self._quote_identifier(catalog[resource_id]["name"], '"')
+                cursor.execute(f"SELECT * FROM {table_sql} LIMIT 0")
+                schema[resource_id] = [entry[0] for entry in cursor.description]
+            sql, parameters = compile_read_plan(plan, schema)
+            cursor.execute(sql, parameters)
+            columns = [entry[0] for entry in cursor.description]
+            rows = [dict(zip(columns, row)) for row in cursor.fetchmany(self.MAX_READ_ROWS + 1)]
+            if len(rows) > self.MAX_READ_ROWS:
+                raise ValueError("Connector result exceeds row limit.")
+            return {"columns": columns, "rows": rows, "row_count": len(rows)}
+        finally:
+            cursor.close()
 
     def close(self) -> None:
         """Close the database connection."""

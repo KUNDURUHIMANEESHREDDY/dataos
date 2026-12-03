@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import datetime
 import io
+import json
 import os
 import sqlite3
 import time
@@ -19,6 +20,7 @@ import pandas as pd
 from core.object.model import DataObject, ObjectType
 from core.provenance.model import ProvenanceRecord
 from infrastructure.storage.base import StorageBackend
+from engines.compute.read_plan import compile_read_plan
 
 
 _DENIED_SQLITE_ACTIONS = frozenset(
@@ -92,6 +94,32 @@ class SQLExecutionEngine:
         table_objects: Optional[List[DataObject]] = None,
         agent_or_user: str = "system",
     ) -> Dict[str, Any]:
+        # Compatibility entrypoint rejects text without reaching the database.
+        # Even a dict supplied to this obsolete method cannot authorize a scope.
+        return self._execute(sql_query if isinstance(sql_query, str) else "", None, agent_or_user)
+
+    def execute_read_plan(
+        self,
+        plan: Any,
+        *,
+        authorized_table_objects: List[DataObject],
+        agent_or_user: str,
+    ) -> Dict[str, Any]:
+        """Execute a structured plan only over an explicitly authorized dataset set.
+
+        Authorization must be performed by the caller before invoking this method.
+        This path never defaults to global storage or falls back to raw SQL.
+        """
+        if not isinstance(authorized_table_objects, list) or not isinstance(agent_or_user, str) or not agent_or_user.strip():
+            raise ValueError("An explicit authorized dataset list and principal are required")
+        return self._execute(plan, authorized_table_objects, agent_or_user)
+
+    def _execute(
+        self,
+        sql_query: Any,
+        table_objects: Optional[List[DataObject]],
+        agent_or_user: str,
+    ) -> Dict[str, Any]:
         """
         Execute one bounded, read-only SQL query against tabular DataObjects.
 
@@ -106,22 +134,19 @@ class SQLExecutionEngine:
 
         conn = sqlite3.connect(":memory:")
         registered_tables: List[str] = []
+        registered_schema: Dict[str, List[str]] = {}
         source_object_ids: List[str] = []
         ambiguous_table_names: List[str] = []
 
         try:
-            if not isinstance(sql_query, str) or not sql_query.strip():
-                raise ValueError("SQL query must be a non-empty string")
-            if len(sql_query.encode("utf-8")) > self.MAX_QUERY_BYTES:
-                raise ValueError(
-                    f"SQL query exceeds the {self.MAX_QUERY_BYTES}-byte limit"
-                )
-
+            if isinstance(sql_query, str) and len(sql_query.encode("utf-8")) > self.MAX_QUERY_BYTES:
+                raise ValueError(f"SQL query exceeds the {self.MAX_QUERY_BYTES}-byte limit")
+            if not isinstance(sql_query, dict):
+                raise ValueError("SQL text is not supported; use a structured read plan")
+            if len(json.dumps(sql_query, ensure_ascii=False, allow_nan=False).encode("utf-8")) > self.MAX_QUERY_BYTES:
+                raise ValueError(f"Read plan exceeds the {self.MAX_QUERY_BYTES}-byte limit")
             if table_objects is None:
-                table_objects = self.storage.list_objects(
-                    object_type=ObjectType.DATASET.value,
-                    limit=100,
-                )
+                raise ValueError("Authorized dataset scope required")
 
             prepared_datasets = []
             alias_owners: Dict[str, set[str]] = {}
@@ -195,6 +220,7 @@ class SQLExecutionEngine:
                         continue
                     df.to_sql(table_name, conn, if_exists="fail", index=False)
                     registered_tables.append(table_name)
+                    registered_schema[table_name] = [str(column) for column in df.columns]
                     registered_for_object = True
                 if registered_for_object:
                     source_object_ids.append(obj.id)
@@ -209,7 +235,8 @@ class SQLExecutionEngine:
                 1_000,
             )
 
-            cursor = conn.execute(sql_query)
+            compiled_sql, bound_params = compile_read_plan(sql_query, registered_schema)
+            cursor = conn.execute(compiled_sql, bound_params)
             if cursor.description is None:
                 raise ValueError("Only read-only SQL queries that return rows are supported")
 

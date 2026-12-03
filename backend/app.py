@@ -6,6 +6,7 @@ search, provenance, agents, workflows, and catalog to the web frontend and exter
 """
 
 from __future__ import annotations
+import json
 import os
 import uuid
 import datetime
@@ -552,8 +553,45 @@ async def graph_analytics(algorithm: str = "pagerank"):
 
 @app.post("/api/compute/sql", summary="Execute SQL Query")
 async def compute_sql(req: SQLQueryRequest):
-    res = dataos.sql(req.query)
-    return res
+    raise HTTPException(status_code=410, detail="SQL text is retired. Use /api/compute/read-plan.")
+
+
+def _dataset_readable_by(obj: DataObject, user: User) -> bool:
+    """Evaluate persisted read grants only; write grants never imply read."""
+    if user.role == "admin":
+        return True
+    permissions = obj.permissions
+    if not isinstance(permissions, dict):
+        return False
+    if permissions.get("owner") == user.id:
+        return True
+    readers = permissions.get("read")
+    return (
+        isinstance(readers, list)
+        and all(isinstance(reader, str) for reader in readers)
+        and (user.id in readers or "*" in readers)
+    )
+
+
+@app.post("/api/compute/read-plan", summary="Execute authenticated structured read plan")
+async def compute_read_plan(
+    plan: Dict[str, Any],
+    current_user: User = Depends(require_capability(Capability.QUERY_SQL.value)),
+):
+    if len(json.dumps(plan, ensure_ascii=False).encode("utf-8")) > 64 * 1024:
+        raise HTTPException(status_code=413, detail="Read plan exceeds byte limit")
+    def execute():
+        # The list is created by the server, never supplied by the requester.
+        datasets = dataos.storage.list_objects(object_type=ObjectType.DATASET.value, limit=100)
+        authorized = [obj for obj in datasets if _dataset_readable_by(obj, current_user)]
+        return dataos.sql_engine.execute_read_plan(
+            plan, authorized_table_objects=authorized, agent_or_user=current_user.id
+        )
+    result = await run_in_threadpool(execute)
+    if not result.get("success"):
+        # Do not expose storage internals or distinguish private from missing data.
+        raise HTTPException(status_code=422, detail="Invalid or unauthorized read plan")
+    return result
 
 
 @app.post("/api/compute/python", summary="Execute Python Sandbox")
@@ -584,7 +622,7 @@ async def query_unified(req: UnifiedQueryRequest, current_user: Optional[User] =
         )
 
     if query_type == "sql":
-        return dataos.sql(req.query)
+        raise HTTPException(status_code=410, detail="SQL text is retired. Use /api/compute/read-plan.")
     if query_type == "python":
         require_python_compute_enabled()
         return dataos.python(req.query)
@@ -811,13 +849,46 @@ class MultiAgentPipelineRequest(BaseModel):
 
 @app.post("/api/agents/pipeline/research", summary="Run Composable Multi-Agent Research Pipeline (Rule #20)")
 async def run_multi_agent_pipeline_api(req: MultiAgentPipelineRequest):
-    res = dataos.multi_agent.run_end_to_end_research_pipeline(
-        goal_prompt=req.goal_prompt,
-        target_dataset_id=req.target_dataset_id,
-        analysis_sql_or_python=req.analysis_sql_or_python,
-        quality_rules=req.quality_rules,
-    )
-    return res
+    raise HTTPException(status_code=410, detail="Legacy research execution is retired. Use /api/agents/pipeline/read-plan.")
+
+
+class ResearchReadPlanRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    goal_prompt: str = Field(min_length=1, max_length=2000)
+    target_dataset_id: str = Field(min_length=1, max_length=128)
+    read_plan: Dict[str, Any]
+    joined_dataset_ids: List[str] = Field(default_factory=list, max_length=4)
+    quality_rules: Optional[List[Dict[str, Any]]] = None
+
+
+@app.post("/api/agents/pipeline/read-plan", summary="Run authenticated structured research pipeline")
+async def run_research_read_plan(
+    req: ResearchReadPlanRequest,
+    current_user: User = Depends(require_capability(Capability.EXECUTE_WORKFLOW.value)),
+):
+    if not current_user.has_capability(Capability.QUERY_SQL.value):
+        raise HTTPException(status_code=403, detail="Query capability required")
+    if len(json.dumps(req.read_plan, ensure_ascii=False).encode("utf-8")) > 64 * 1024:
+        raise HTTPException(status_code=413, detail="Read plan exceeds byte limit")
+    def execute():
+        source_ids = [req.target_dataset_id, *req.joined_dataset_ids]
+        if len(set(source_ids)) != len(source_ids) or any(not source or len(source) > 128 for source in source_ids):
+            raise HTTPException(status_code=422, detail="Invalid research dataset scope")
+        authorized = []
+        for source_id in source_ids:
+            obj = dataos.storage.get_object(source_id)
+            if obj is None or obj.type != ObjectType.DATASET.value or not _dataset_readable_by(obj, current_user):
+                raise HTTPException(status_code=404, detail="Dataset not found")
+            authorized.append(obj)
+        try:
+            return dataos.multi_agent.run_end_to_end_research_pipeline(
+                goal_prompt=req.goal_prompt, target_dataset_id=source_ids[0],
+                read_plan=req.read_plan, authorized_table_objects=authorized,
+                query_principal=current_user.id, quality_rules=req.quality_rules,
+            )
+        except (ValueError, PermissionError) as exc:
+            raise HTTPException(status_code=422, detail="Invalid or unauthorized research read plan") from exc
+    return await run_in_threadpool(execute)
 
 
 @app.get("/api/recommendations/connections/{object_id}", summary="Graph Recommendation & Missing Link Discovery (Rule #57)")
@@ -865,6 +936,24 @@ async def execute_agent(req: AgentExecutionRequest, current_user: Optional[User]
                 status_code=403,
                 detail=f"Capability '{capability.value}' is not permitted for role '{current_user.role}'.",
             )
+        if capability == Capability.QUERY_SQL:
+            if current_user is None:
+                raise HTTPException(status_code=401, detail="Authenticated user required")
+            if set(req.params) != {"read_plan"}:
+                raise HTTPException(status_code=422, detail="A structured read_plan is required")
+            if len(json.dumps(req.params, ensure_ascii=False).encode("utf-8")) > 64 * 1024:
+                raise HTTPException(status_code=413, detail="Read plan exceeds byte limit")
+            def execute_scoped():
+                datasets = dataos.storage.list_objects(object_type=ObjectType.DATASET.value, limit=100)
+                authorized = [obj for obj in datasets if _dataset_readable_by(obj, current_user)]
+                return agent.execute_capability(
+                    capability, req.params, authorized_table_objects=authorized,
+                    query_principal=current_user.id,
+                )
+            result = await run_in_threadpool(execute_scoped)
+            if not result.get("success"):
+                raise HTTPException(status_code=422, detail="Invalid or unauthorized read plan")
+            return result
         return agent.execute_capability(capability, req.params)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=f"Invalid capability: {req.capability}") from exc

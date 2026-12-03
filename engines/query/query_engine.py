@@ -29,18 +29,22 @@ class UnifiedQueryEngine:
 
     def execute_query(
         self,
-        query_text: str,
+        query_text: Any,
         query_type: str = "auto",  # "sql", "python", "graph", "natural_language", "auto"
         context_object_id: Optional[str] = None,
-        agent_or_user: str = "system"
+        agent_or_user: str = "system",
+        *,
+        authorized_table_objects: Optional[List[DataObject]] = None,
     ) -> Dict[str, Any]:
         """Execute a query through the unified interface with full provenance capture."""
         now = datetime.datetime.now(datetime.timezone.utc).isoformat()
 
         # Auto-detect query type if requested
         if query_type == "auto":
-            clean = query_text.strip()
-            if clean.upper().startswith(("SELECT", "WITH", "SHOW", "DESCRIBE")):
+            clean = query_text.strip() if isinstance(query_text, str) else ""
+            if isinstance(query_text, dict):
+                query_type = "sql"
+            elif clean.upper().startswith(("SELECT", "WITH", "SHOW", "DESCRIBE")):
                 query_type = "sql"
             elif clean.startswith(("import ", "from ", "def ", "for ", "dfs[", "objects[")):
                 query_type = "python"
@@ -51,7 +55,11 @@ class UnifiedQueryEngine:
 
         # Dispatch based on type
         if query_type == "sql":
-            res = self.sql_engine.execute_sql(query_text, agent_or_user=agent_or_user)
+            if not isinstance(query_text, dict) or authorized_table_objects is None or not agent_or_user.strip():
+                return {"query_type": "sql", "query_text": query_text, "success": False,
+                        "results": [], "columns": [], "row_count": 0,
+                        "error": "Explicitly scoped structured read plan required"}
+            res = self.sql_engine.execute_read_plan(query_text, authorized_table_objects=authorized_table_objects, agent_or_user=agent_or_user)
             return {
                 "query_type": "sql",
                 "query_text": query_text,

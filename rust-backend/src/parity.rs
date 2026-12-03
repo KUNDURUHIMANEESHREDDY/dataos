@@ -1401,7 +1401,11 @@ pub(crate) async fn knowledge_query(
 pub struct ResearchPipelineRequest {
     goal_prompt: String,
     target_dataset_id: String,
+    #[serde(default)]
     analysis_sql_or_python: String,
+    read_plan: Option<Value>,
+    #[serde(default)]
+    joined_dataset_ids: Vec<String>,
     quality_rules: Option<Vec<Value>>,
 }
 
@@ -1435,6 +1439,17 @@ fn py_str_short(value: &Value) -> String {
     py_repr(value).chars().take(60).collect()
 }
 
+pub(crate) async fn pipeline_read_plan(
+    state: State<AppState>,
+    user: Extension<CurrentUser>,
+    Json(request): Json<ResearchPipelineRequest>,
+) -> Result<Json<Value>, ApiError> {
+    if request.read_plan.is_none() || !request.analysis_sql_or_python.is_empty() {
+        return Err(ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "A structured read plan is required"));
+    }
+    pipeline_research(state, user, Json(request)).await
+}
+
 pub(crate) async fn pipeline_research(
     State(state): State<AppState>,
     Extension(CurrentUser(user)): Extension<CurrentUser>,
@@ -1451,6 +1466,33 @@ pub(crate) async fn pipeline_research(
             StatusCode::UNPROCESSABLE_ENTITY,
             "target_dataset_id must be a non-empty string",
         ));
+    }
+
+    if request.read_plan.is_none() {
+        return Err(ApiError::new(StatusCode::GONE, "Legacy research execution is retired. Use /api/agents/pipeline/read-plan."));
+    }
+    let mut source_ids = vec![request.target_dataset_id.clone()];
+    if request.read_plan.is_some() {
+        source_ids.extend(request.joined_dataset_ids.iter().cloned());
+        if source_ids.len() > 5 || source_ids.iter().any(|id| id.is_empty() || id.len() > 128)
+            || source_ids.iter().collect::<HashSet<_>>().len() != source_ids.len() {
+            return Err(ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "Invalid research dataset scope"));
+        }
+        let user = user.as_ref().ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "Authenticated user required"))?;
+        let caps = crate::auth::role_capabilities(&user.role);
+        if !caps.contains(&"query_sql") || !caps.contains(&"execute_workflow") {
+            return Err(ApiError::new(StatusCode::FORBIDDEN, "Research and query capabilities required"));
+        }
+        if !request.analysis_sql_or_python.is_empty() {
+            return Err(ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "Provide only a structured read plan"));
+        }
+        for id in &source_ids {
+            let allowed = state.db.can_read_object(id, &user.id, user.role == "admin").map_err(internal)?;
+            let dataset = state.db.get_object(id).map_err(internal)?;
+            if !allowed || dataset.as_ref().and_then(|obj| obj.get("type")).and_then(Value::as_str) != Some("dataset") {
+                return Err(ApiError::new(StatusCode::NOT_FOUND, "Dataset not found."));
+            }
+        }
     }
 
     if let Some(user) = user.as_ref() {
@@ -1493,20 +1535,31 @@ pub(crate) async fn pipeline_research(
         "duration_ms": ms_since(stage_started)
     }));
 
-    // Stage 2 — analysis agent: verified computation. The Rust runtime has no
-    // Python sandbox, so only read-only SQL can be honoured here.
-    let analysis = request.analysis_sql_or_python.trim();
-    if !analysis.to_uppercase().starts_with("SELECT") {
-        return Err(ApiError::new(
-            StatusCode::NOT_IMPLEMENTED,
-            "Stage 2 of the research pipeline requires Python compute for non-SELECT analysis, which has not been migrated to Rust. Pass a read-only SELECT statement.",
-        ));
-    }
+    // Stage 2 — analysis agent: verified structured computation.
     let stage_started = Instant::now();
-    let compute_result = if let Some(user) = user.as_ref().filter(|user| user.role != "admin") {
-        sql_engine::execute_sql_for_owner(&request.analysis_sql_or_python, &state.db, &user.id)
+    let compute_result = if let Some(plan) = request.read_plan.as_ref() {
+        let user = user.as_ref().ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "Authenticated user required"))?;
+        let aliases: Vec<String> = source_ids.iter().map(|id| format!("tbl_{}", id.chars().take(8).collect::<String>())).collect();
+        let joined: Vec<&str> = match plan.get("joins") {
+            None => vec![],
+            Some(value) => value.as_array().ok_or_else(|| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "Invalid join list"))?
+                .iter().map(|item| item.get("table").and_then(Value::as_str).unwrap_or("")).collect(),
+        };
+        if plan.get("table").and_then(Value::as_str) != Some(aliases[0].as_str())
+            || joined != aliases[1..].iter().map(String::as_str).collect::<Vec<_>>()
+            || aliases.iter().collect::<HashSet<_>>().len() != aliases.len() {
+            return Err(ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "Research plan must use ordered authorized dataset ID aliases"));
+        }
+        let result = sql_engine::execute_dataset_read_plan(plan, &state.db, &user.id, user.role == "admin", &source_ids)
+            .map_err(|_| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "Invalid or unauthorized research read plan"))?;
+        let recorded: HashSet<&str> = result.pointer("/provenance/input_sources").and_then(Value::as_array)
+            .into_iter().flatten().filter_map(Value::as_str).collect();
+        if recorded != source_ids.iter().map(String::as_str).collect() {
+            return Err(ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "Research computation source verification failed"));
+        }
+        result
     } else {
-        sql_engine::execute_sql(&request.analysis_sql_or_python, &state.db)
+        return Err(ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "Structured research read plan required"));
     };
     let compute_success = compute_result
         .get("success")
@@ -1582,7 +1635,7 @@ pub(crate) async fn pipeline_research(
     let prompt = format!("Create verified executive summary for {}", request.goal_prompt);
     let context_data = vec![
         json!({"computation_output": compute_result}),
-        json!({"target_dataset": request.target_dataset_id}),
+        json!({"target_dataset": request.target_dataset_id, "source_dataset_ids": source_ids}),
         json!({"quality_pass": quality_pass}),
     ];
     let mut summary_lines: Vec<String> = Vec::new();
@@ -1602,6 +1655,8 @@ pub(crate) async fn pipeline_research(
         "pipeline_id": pipeline_id,
         "goal": request.goal_prompt,
         "target_dataset_id": request.target_dataset_id,
+        "source_dataset_ids": source_ids,
+        "quality_scope": "primary_dataset",
         "quality_pass": quality_pass,
         "ai_model": "dataos_deterministic_v1",
         "total_tokens": prompt_tokens + completion_tokens,
@@ -1625,16 +1680,12 @@ pub(crate) async fn pipeline_research(
         .unwrap_or_default()
         .to_string();
 
-    state
-        .db
-        .create_relationship(
-            &report_id,
-            &request.target_dataset_id,
-            "derived_from",
-            1.0,
+    for source_id in &source_ids {
+        state.db.create_relationship(
+            &report_id, source_id, "derived_from", 1.0,
             json!({"pipeline": pipeline_id}),
-        )
-        .map_err(internal)?;
+        ).map_err(internal)?;
+    }
 
     stages.push(json!({
         "stage": 4,
@@ -2426,17 +2477,20 @@ pub(crate) async fn agents_execute(
             })))
         }
         "query_sql" => {
-            let query = params.get("query").and_then(Value::as_str).unwrap_or("");
-            if query.trim().is_empty() {
-                return Err(ApiError::new(StatusCode::BAD_REQUEST, "params.query is required for query_sql"));
+            let user = user.as_ref().ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "Authenticated user required"))?;
+            if request.agent_id != "agent_analysis" || !crate::auth::role_capabilities(&user.role).contains(&"query_sql") {
+                return Err(ApiError::new(StatusCode::FORBIDDEN, "Query capability required"));
             }
+            let plan = params.as_object()
+                .filter(|object| object.len() == 1)
+                .and_then(|object| object.get("read_plan"))
+                .ok_or_else(|| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "A structured read_plan is required"))?;
+            let result = sql_engine::execute_read_plan(plan, &state.db, &user.id, user.role == "admin")
+                .map_err(|_| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "Invalid or unauthorized read plan"))?;
             Ok(Json(json!({
                 "agent_id": request.agent_id,
                 "capability": request.capability,
-                "result": match user.as_ref().filter(|user| user.role != "admin") {
-                    Some(user) => sql_engine::execute_sql_for_owner(query, &state.db, &user.id),
-                    None => sql_engine::execute_sql(query, &state.db),
-                },
+                "result": result,
                 "runtime": "rust-deterministic"
             })))
         }

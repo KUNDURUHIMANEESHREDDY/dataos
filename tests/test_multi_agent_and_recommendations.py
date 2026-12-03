@@ -45,7 +45,11 @@ class TestMultiAgentAndRecommendations(unittest.TestCase):
         res = self.pipeline.run_end_to_end_research_pipeline(
             goal_prompt="Analyze exam score variance by section in grades dataset",
             target_dataset_id=self.dataset_obj.id,
-            analysis_sql_or_python="SELECT section, AVG(score) as avg_score, COUNT(*) as count FROM grades GROUP BY section ORDER BY avg_score DESC;",
+            read_plan={"table": f"tbl_{self.dataset_obj.id[:8]}", "columns": ["section"],
+                       "group_by": ["section"], "aggregates": [
+                           {"fn": "avg", "column": "score", "as": "avg_score"}, {"fn": "count", "as": "count"}],
+                       "order_by": [{"column": "avg_score", "direction": "desc"}]},
+            authorized_table_objects=[self.dataset_obj], query_principal="test-research",
             quality_rules=[
                 {"type": "row_count_min", "min_rows": 2},
                 {"type": "not_null", "column": "score", "max_null_ratio": 0.0}
@@ -80,6 +84,52 @@ class TestMultiAgentAndRecommendations(unittest.TestCase):
         rels = self.storage.list_relationships(source_id=report_obj.id)
         self.assertEqual(len(rels), 1)
         self.assertEqual(rels[0].target, self.dataset_obj.id)
+
+    def test_structured_research_pipeline(self):
+        result = self.pipeline.run_end_to_end_research_pipeline(
+            goal_prompt="Average score by section",
+            target_dataset_id=self.dataset_obj.id,
+            read_plan={"table": f"tbl_{self.dataset_obj.id[:8]}", "columns": ["section"],
+                       "group_by": ["section"], "aggregates": [
+                           {"fn": "avg", "column": "score", "as": "average"}]},
+            authorized_table_objects=[self.dataset_obj], query_principal="research-user",
+        )
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(len(result["trace"]["stages"]), 4)
+        report = self.storage.get_object(result["report_object_id"])
+        self.assertEqual(report.permissions["owner"], "research-user")
+        self.assertEqual(report.permissions["read"], ["research-user"])
+        self.assertEqual(self.storage.list_relationships(source_id=report.id)[0].target, self.dataset_obj.id)
+        with self.assertRaises(PermissionError):
+            self.pipeline.run_end_to_end_research_pipeline(
+                goal_prompt="Unavailable dataset", target_dataset_id=self.dataset_obj.id,
+                read_plan={"table": f"tbl_{self.dataset_obj.id[:8]}", "columns": ["score"]},
+                authorized_table_objects=[], query_principal="research-user",
+            )
+
+    def test_joined_research_records_all_sources(self):
+        other = self.storage.save_object(DataObject(
+            type=ObjectType.DATASET.value,
+            properties={"filename": "sections.csv"},
+            content=[{"section_key": "A", "teacher": "Ada"}, {"section_key": "B", "teacher": "Grace"}],
+        ))
+        alias = f"tbl_{other.id[:8]}"
+        plan = {"table": f"tbl_{self.dataset_obj.id[:8]}", "columns": ["section"],
+                "joins": [{"table": alias, "kind": "inner", "left": "section",
+                           "right": {"table": alias, "column": "section_key"}}],
+                "group_by": ["section"], "aggregates": [{"fn": "count", "as": "n"}]}
+        kwargs = dict(goal_prompt="Joined section counts", target_dataset_id=self.dataset_obj.id,
+                      read_plan=plan, query_principal="research-user")
+        with self.assertRaises((ValueError, PermissionError)):
+            self.pipeline.run_end_to_end_research_pipeline(**kwargs, authorized_table_objects=[self.dataset_obj])
+        result = self.pipeline.run_end_to_end_research_pipeline(
+            **kwargs, authorized_table_objects=[self.dataset_obj, other])
+        report = self.storage.get_object(result["report_object_id"])
+        expected = {self.dataset_obj.id, other.id}
+        self.assertEqual(set(report.properties["source_dataset_ids"]), expected)
+        self.assertEqual(set(report.provenance["input_sources"]), expected)
+        self.assertEqual({rel.target for rel in self.storage.list_relationships(source_id=report.id)}, expected)
+        self.assertEqual(report.permissions["read"], ["research-user"])
 
     def test_graph_recommendation_engine(self):
         """Rule #57: Suggest missing connections and candidate relationships with explainable evidence."""

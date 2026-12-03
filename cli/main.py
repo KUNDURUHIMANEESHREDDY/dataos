@@ -43,8 +43,9 @@ def main():
     ingest_parser.add_argument("file_path", help="Path to file to ingest")
 
     # SQL command
-    sql_parser = subparsers.add_parser("sql", help="Execute SQL query against DataOS")
-    sql_parser.add_argument("query", help="SQL query string")
+    sql_parser = subparsers.add_parser("sql", help="Execute a structured JSON read plan in the local database")
+    sql_parser.add_argument("query", help="JSON read-plan object (not SQL text)")
+    sql_parser.add_argument("--dataset-id", action="append", required=True, help="Explicit local dataset ID; repeat for joined datasets")
 
     # Search command
     search_parser = subparsers.add_parser("search", help="Hybrid search across DataOS")
@@ -72,8 +73,20 @@ def main():
             print(json.dumps(res, indent=2, default=str))
 
         elif args.command == "sql":
-            res = dataos.sql(args.query)
+            try:
+                plan = json.loads(args.query)
+                ids = args.dataset_id
+                if not 1 <= len(ids) <= 5 or len(set(ids)) != len(ids):
+                    raise ValueError("Supply one to five unique dataset IDs")
+                datasets = [dataos.storage.get_object(dataset_id) for dataset_id in ids]
+                if any(obj is None or obj.type != "dataset" for obj in datasets):
+                    raise ValueError("Dataset not found")
+                res = dataos.sql_engine.execute_read_plan(plan, authorized_table_objects=datasets, agent_or_user="local-cli")
+            except (ValueError, TypeError) as exc:
+                parser.error(str(exc))
             print(json.dumps(res, indent=2, default=str))
+            if not res.get("success"):
+                sys.exit(1)
 
         elif args.command == "search":
             res = dataos.search(args.query, top_k=args.limit)

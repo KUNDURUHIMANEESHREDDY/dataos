@@ -74,7 +74,7 @@ fn capability_for(method: &Method, path: &str) -> Option<&'static str> {
     if method == Method::POST {
         match path {
             "/api/compute/python" | "/api/python" => return Some("compute_python"),
-            "/api/compute/sql" => return Some("query_sql"),
+            "/api/compute/sql" | "/api/compute/read-plan" => return Some("query_sql"),
             "/api/workflows/execute" => return Some("execute_workflow"),
             "/api/vectors/recompute" => return Some("transform_data"),
             "/api/objects" | "/api/objects/" => return Some("create_object"),
@@ -416,16 +416,23 @@ async fn auth_users(State(state): State<AppState>, Extension(CurrentUser(user)):
     ok_json(json!({"total": users.len(), "users": users}))
 }
 
-async fn compute_sql(
+async fn compute_sql() -> Result<Json<Value>, ApiError> {
+    Err(ApiError::new(StatusCode::GONE, "SQL text is retired. Use /api/compute/read-plan."))
+}
+
+async fn compute_read_plan(
     State(state): State<AppState>,
     Extension(CurrentUser(user)): Extension<CurrentUser>,
-    Json(req): Json<QueryRequest>,
-) -> Json<Value> {
-    let result = match user.filter(|user| user.role != "admin") {
-        Some(user) => sql_engine::execute_sql_for_owner(&req.query, &state.db, &user.id),
-        None => sql_engine::execute_sql(&req.query, &state.db),
-    };
-    Json(result)
+    Json(plan): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let user = user.ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "Authenticated user required"))?;
+    if !role_capabilities(&user.role).contains(&"query_sql") {
+        return Err(ApiError::new(StatusCode::FORBIDDEN, "Query capability required"));
+    }
+    let result = tokio::task::spawn_blocking(move || {
+        sql_engine::execute_read_plan(&plan, &state.db, &user.id, user.role == "admin")
+    }).await.map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "Read plan execution failed"))?;
+    result.map(Json).map_err(|_| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "Invalid or unauthorized read plan"))
 }
 
 async fn compute_python() -> (StatusCode, Json<Value>) {
@@ -465,10 +472,7 @@ async fn unified_query(State(state): State<AppState>, Extension(CurrentUser(user
     }
 
     match resolved.as_str() {
-        "sql" => Ok(Json(match user.as_ref().filter(|user| user.role != "admin") {
-            Some(user) => sql_engine::execute_sql_for_owner(&req.query, &state.db, &user.id),
-            None => sql_engine::execute_sql(&req.query, &state.db),
-        })),
+        "sql" => Err(ApiError::new(StatusCode::GONE, "SQL text is retired. Use /api/compute/read-plan.")),
         "python" => Err(ApiError::new(StatusCode::FORBIDDEN, "Python compute is not available in the Rust backend until an equivalent sandbox is implemented and reviewed.")),
         "search" => Ok(Json(search_objects(&state.db, &req.query, 20, user.as_ref()))),
         "ask" | "natural_language" => Err(ApiError::new(StatusCode::NOT_IMPLEMENTED, "The natural-language Ask engine has not been migrated to the Rust backend yet.")),
@@ -840,11 +844,13 @@ fn build_router(state: AppState) -> Router {
         .route("/api/sharing/verify_token", post(parity::sharing_verify_token))
         .route("/api/workflows/execute", post(parity::workflows_execute))
         .route("/api/agents/pipeline/research", post(parity::pipeline_research))
+        .route("/api/agents/pipeline/read-plan", post(parity::pipeline_read_plan))
         .route("/api/agents/execute", post(parity::agents_execute))
         .route("/api/knowledge/query", post(parity::knowledge_query))
         .route("/api/search/", get(search))
         .route("/api/search", get(search))
         .route("/api/compute/sql", post(compute_sql))
+        .route("/api/compute/read-plan", post(compute_read_plan))
         .route("/api/compute/python", post(compute_python))
         .route("/api/query", post(unified_query))
         .route("/api/query/", post(unified_query))
