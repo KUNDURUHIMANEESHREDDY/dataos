@@ -115,20 +115,30 @@ class MultiAgentPipeline:
         if read_plan is not None:
             if not isinstance(read_plan, dict) or analysis_sql_or_python or authorized_table_objects is None or not query_principal:
                 raise PermissionError("Explicit authorized dataset scope and principal required")
-            # The report and quality stages have a single target. Until their
-            # provenance supports multiple sources, this route accepts only a
-            # plan over that target; general joins use the read-plan endpoint.
-            scoped = [obj for obj in authorized_table_objects if obj.id == target_dataset_id]
-            if len(scoped) != 1 or read_plan.get("joins"):
-                raise PermissionError("Research plan must be scoped to its authorized target")
-            if read_plan.get("table") != f"tbl_{target_dataset_id[:8]}":
-                raise ValueError("Research plan must use the target dataset ID alias")
+            scoped = list(authorized_table_objects)
+            source_ids = [obj.id for obj in scoped]
+            if (not 1 <= len(scoped) <= 5 or source_ids[0] != target_dataset_id
+                    or len(set(source_ids)) != len(source_ids)
+                    or any(obj.type != ObjectType.DATASET.value for obj in scoped)):
+                raise PermissionError("Research plan requires explicit authorized dataset scope")
+            aliases = [f"tbl_{obj.id[:8]}" for obj in scoped]
+            joins = read_plan.get("joins", [])
+            if (not isinstance(joins, list) or any(not isinstance(item, dict) for item in joins)
+                    or read_plan.get("table") != aliases[0]
+                    or [item.get("table") for item in joins] != aliases[1:]
+                    or len(set(aliases)) != len(aliases)):
+                raise ValueError("Research plan must use the ordered authorized dataset ID aliases")
             verified_compute = self.analysis_agent.execute_capability(
                 Capability.QUERY_SQL, {"read_plan": read_plan},
                 authorized_table_objects=scoped, query_principal=query_principal,
             )
             if not verified_compute.get("success"):
                 raise ValueError("Invalid or unauthorized research read plan")
+            recorded = verified_compute.get("output", {}).get("provenance", {}).get("input_sources", [])
+            if set(recorded) != set(source_ids):
+                raise ValueError("Research computation source verification failed")
+        else:
+            source_ids = [target_dataset_id]
         pipeline_id = f"pipeline_{uuid.uuid4().hex[:8]}"
         start_time = time.time()
         pipeline_trace = {
@@ -143,7 +153,7 @@ class MultiAgentPipeline:
         s1_start = time.time()
         if read_plan is not None:
             # Do not search global storage on behalf of a scoped caller.
-            search_res = {"output": [{"id": target_dataset_id}]}
+            search_res = {"output": [{"id": source_id} for source_id in source_ids]}
         else:
             search_res = self.research_agent.execute_capability(
                 Capability.SEARCH,
@@ -226,7 +236,7 @@ class MultiAgentPipeline:
             prompt=f"Create verified executive summary for {goal_prompt}",
             context_data=[
                 {"computation_output": compute_res.get("output", {})},
-                {"target_dataset": target_dataset_id},
+                {"target_dataset": target_dataset_id, "source_dataset_ids": source_ids},
                 {"quality_pass": quality_status}
             ]
         )
@@ -235,9 +245,9 @@ class MultiAgentPipeline:
         # Ground the report with concrete verified assertion
         assertion = GroundedAssertion(
             claim=f"Analysis computed for {target_dataset_id} under pipeline {pipeline_id}.",
-            evidence=[{"dataset_id": target_dataset_id}],
+            evidence=[{"dataset_id": source_id} for source_id in source_ids],
             computations=[compute_res.get("output", {})],
-            source_object_ids=[target_dataset_id]
+            source_object_ids=source_ids
         )
         grounded_verification = self.grounding.ground_response(
             summary_text=ai_resp.content,
@@ -253,6 +263,8 @@ class MultiAgentPipeline:
                 "pipeline_id": pipeline_id,
                 "goal": goal_prompt,
                 "target_dataset_id": target_dataset_id,
+                "source_dataset_ids": source_ids,
+                "quality_scope": "primary_dataset",
                 "quality_pass": quality_status,
                 "ai_model": ai_resp.model,
                 "total_tokens": ai_resp.total_tokens,
@@ -261,6 +273,7 @@ class MultiAgentPipeline:
             content=ai_resp.content,
             provenance={
                 "pipeline": pipeline_id,
+                "input_sources": source_ids,
                 "agents_involved": ["agent_research", "agent_analysis", "agent_quality", "agent_report"],
                 "zero_fabrication_checked": True
             },
@@ -271,12 +284,13 @@ class MultiAgentPipeline:
         self.storage.save_object(report_obj)
 
         # Link report -> derived_from -> dataset
-        self.storage.save_relationship(Relationship(
-            source=report_obj.id,
-            target=target_dataset_id,
-            relation_type=RelationType.DERIVED_FROM.value,
-            confidence=1.0
-        ))
+        for source_id in source_ids:
+            self.storage.save_relationship(Relationship(
+                source=report_obj.id,
+                target=source_id,
+                relation_type=RelationType.DERIVED_FROM.value,
+                confidence=1.0
+            ))
 
         s4_duration = round((time.time() - s4_start) * 1000.0, 2)
         pipeline_trace["stages"].append({
