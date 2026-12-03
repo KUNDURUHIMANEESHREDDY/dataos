@@ -102,9 +102,11 @@ def test_graph_analytics_uses_supported_namespace(monkeypatch):
 
 
 def test_compute_routes_call_real_kernel_methods(monkeypatch):
-    monkeypatch.setattr(api.dataos, "sql", lambda query: {"sql": query})
+    monkeypatch.setattr(api.dataos, "sql", lambda *args: pytest.fail("Raw SQL must never execute"))
     monkeypatch.setattr(api.dataos, "python", lambda code, input_object_ids=None: {"code": code, "inputs": input_object_ids})
-    assert run(api.compute_sql(api.SQLQueryRequest(query="SELECT 1"))) == {"sql": "SELECT 1"}
+    with pytest.raises(HTTPException) as retired:
+        run(api.compute_sql(api.SQLQueryRequest(query="SELECT 1")))
+    assert retired.value.status_code == 410
     assert run(api.compute_python(api.PythonComputeRequest(code="print(1)", input_object_ids=["obj-1"]))) == {
         "code": "print(1)", "inputs": ["obj-1"]
     }
@@ -141,11 +143,11 @@ def test_python_compute_requires_explicit_production_opt_in(monkeypatch):
 
 
 def test_unified_query_auto_dispatches_sql_and_natural_language(monkeypatch):
-    monkeypatch.setattr(api.dataos, "sql", lambda query: {"kind": "sql", "query": query})
+    monkeypatch.setattr(api.dataos, "sql", lambda *args: pytest.fail("Raw SQL must never execute"))
     monkeypatch.setattr(api.dataos, "ask", lambda query: {"kind": "ask", "query": query})
-    assert run(api.query_unified(api.UnifiedQueryRequest(query="SELECT 1"), current_user=None)) == {
-        "kind": "sql", "query": "SELECT 1"
-    }
+    with pytest.raises(HTTPException) as retired:
+        run(api.query_unified(api.UnifiedQueryRequest(query="SELECT 1"), current_user=None))
+    assert retired.value.status_code == 410
     assert run(api.query_unified(api.UnifiedQueryRequest(query="Why is this dataset empty?"), current_user=None)) == {
         "kind": "ask", "query": "Why is this dataset empty?"
     }
@@ -367,10 +369,11 @@ def test_multi_agent_pipeline_uses_runtime_orchestrator(monkeypatch):
         "run_end_to_end_research_pipeline",
         lambda **kwargs: {"goal": kwargs["goal_prompt"], "target": kwargs["target_dataset_id"]},
     )
-    result = run(api.run_multi_agent_pipeline_api(api.MultiAgentPipelineRequest(
-        goal_prompt="profile sales", target_dataset_id="sales-1", analysis_sql_or_python="SELECT 1"
-    )))
-    assert result == {"goal": "profile sales", "target": "sales-1"}
+    with pytest.raises(HTTPException) as retired:
+        run(api.run_multi_agent_pipeline_api(api.MultiAgentPipelineRequest(
+            goal_prompt="profile sales", target_dataset_id="sales-1", analysis_sql_or_python="SELECT 1"
+        )))
+    assert retired.value.status_code == 410
 
 
 def test_sharing_duration_validation():
