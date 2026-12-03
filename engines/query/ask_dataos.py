@@ -65,7 +65,9 @@ class AskDataOSEngine:
         """
         q_clean = query.strip()
         q_lower = q_clean.lower()
-        if re.match(r"^(SELECT|WITH|SHOW|DESCRIBE)\b", q_clean, re.IGNORECASE):
+        # SHOW/DESCRIBE are also ordinary natural-language verbs. This engine
+        # never executes SQL text, so keep evidence requests on the NL path.
+        if re.match(r"^SELECT\b|^WITH\s+\w+\s+AS\s*\(", q_clean, re.IGNORECASE):
             return {"query": query, "intent": "SQL_QUERY", "success": False,
                     "answer": "SQL text is not supported here. Use the authenticated structured read-plan endpoint.",
                     "evidence": [], "execution_details": {"success": False}}
