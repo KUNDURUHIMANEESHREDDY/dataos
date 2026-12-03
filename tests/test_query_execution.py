@@ -41,8 +41,10 @@ class TestQueryExecution(unittest.TestCase):
     def test_sql_query_execution(self):
         """Verify real SQL query execution against registered dataset table."""
         res = self.query_engine.execute_query(
-            "SELECT department, AVG(salary) as avg_sal FROM employees "
-            "GROUP BY department ORDER BY avg_sal DESC;"
+            {"table": "employees", "columns": ["department"], "group_by": ["department"],
+             "aggregates": [{"fn": "avg", "column": "salary", "as": "avg_sal"}],
+             "order_by": [{"column": "avg_sal", "direction": "desc"}]},
+            authorized_table_objects=[self.dataset], agent_or_user="test"
         )
         self.assertTrue(res["success"])
         self.assertEqual(res["row_count"], 2)
@@ -58,9 +60,9 @@ class TestQueryExecution(unittest.TestCase):
             source="file://another-employees.csv",
         ))
 
-        ambiguous = self.sql_engine.execute_sql(
-            "SELECT name FROM employees",
-            table_objects=[self.dataset, second_dataset],
+        ambiguous = self.sql_engine.execute_read_plan(
+            {"table": "employees", "columns": ["name"]},
+            authorized_table_objects=[self.dataset, second_dataset], agent_or_user="test",
         )
         self.assertFalse(ambiguous["success"])
         self.assertIn("employees", ambiguous["ambiguous_table_names"])
@@ -72,9 +74,9 @@ class TestQueryExecution(unittest.TestCase):
         ):
             with self.subTest(dataset_id=dataset.id):
                 alias = f"tbl_{dataset.id[:8]}"
-                result = self.sql_engine.execute_sql(
-                    f"SELECT name FROM {alias}",
-                    table_objects=[self.dataset, second_dataset],
+                result = self.sql_engine.execute_read_plan(
+                    {"table": alias, "columns": ["name"]},
+                    authorized_table_objects=[self.dataset, second_dataset], agent_or_user="test",
                 )
                 self.assertTrue(result["success"], result["error"])
                 self.assertEqual(result["rows"][0]["name"], expected_name)
@@ -113,7 +115,7 @@ class TestQueryExecution(unittest.TestCase):
                 result = self.sql_engine.execute_sql(query, table_objects=[self.dataset])
                 self.assertFalse(result["success"])
                 if "load_extension" in query:
-                    self.assertIn("not authorized", result["error"].lower())
+                    self.assertIn("SQL text is not supported", result["error"])
 
     def test_sql_engine_rejects_multiple_statements(self):
         result = self.sql_engine.execute_sql(
@@ -129,23 +131,22 @@ class TestQueryExecution(unittest.TestCase):
         self.assertIn("byte limit", result["error"])
 
     def test_sql_engine_rejects_oversized_result(self):
-        query = (
-            "WITH RECURSIVE seq(x) AS (VALUES(1) "
-            "UNION ALL SELECT x + 1 FROM seq WHERE x < 10001) "
-            "SELECT x FROM seq"
+        result = self.sql_engine.execute_read_plan(
+            {"table": "employees", "columns": ["name"], "limit": 10001},
+            authorized_table_objects=[self.dataset], agent_or_user="test",
         )
-        result = self.sql_engine.execute_sql(query, table_objects=[])
         self.assertFalse(result["success"])
-        self.assertIn("row limit", result["error"])
+        self.assertIn("limit", result["error"])
 
     def test_sql_engine_enforces_execution_deadline(self):
-        query = (
-            "WITH RECURSIVE seq(x) AS (VALUES(1) "
-            "UNION ALL SELECT x + 1 FROM seq WHERE x < 1000000) "
-            "SELECT sum(x) FROM seq"
-        )
+        dataset = DataObject(type=ObjectType.DATASET.value,
+                             properties={"table_name": "large"},
+                             content=[{"x": i} for i in range(4000)])
+        plan = {"table": "large", "columns": [],
+                "aggregates": [{"fn": "sum", "column": "x", "as": "total"}]}
         with patch.object(SQLExecutionEngine, "MAX_QUERY_SECONDS", -1):
-            result = self.sql_engine.execute_sql(query, table_objects=[])
+            result = self.sql_engine.execute_read_plan(
+                plan, authorized_table_objects=[dataset], agent_or_user="test")
         self.assertFalse(result["success"])
         self.assertIn("interrupted", result["error"].lower())
 
