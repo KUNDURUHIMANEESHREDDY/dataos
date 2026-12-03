@@ -1404,6 +1404,8 @@ pub struct ResearchPipelineRequest {
     #[serde(default)]
     analysis_sql_or_python: String,
     read_plan: Option<Value>,
+    #[serde(default)]
+    joined_dataset_ids: Vec<String>,
     quality_rules: Option<Vec<Value>>,
 }
 
@@ -1466,7 +1468,13 @@ pub(crate) async fn pipeline_research(
         ));
     }
 
+    let mut source_ids = vec![request.target_dataset_id.clone()];
     if request.read_plan.is_some() {
+        source_ids.extend(request.joined_dataset_ids.iter().cloned());
+        if source_ids.len() > 5 || source_ids.iter().any(|id| id.is_empty() || id.len() > 128)
+            || source_ids.iter().collect::<HashSet<_>>().len() != source_ids.len() {
+            return Err(ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "Invalid research dataset scope"));
+        }
         let user = user.as_ref().ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "Authenticated user required"))?;
         let caps = crate::auth::role_capabilities(&user.role);
         if !caps.contains(&"query_sql") || !caps.contains(&"execute_workflow") {
@@ -1475,9 +1483,12 @@ pub(crate) async fn pipeline_research(
         if !request.analysis_sql_or_python.is_empty() {
             return Err(ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "Provide only a structured read plan"));
         }
-        let allowed = state.db.can_read_object(&request.target_dataset_id, &user.id, user.role == "admin").map_err(internal)?;
-        if !allowed {
-            return Err(ApiError::new(StatusCode::NOT_FOUND, "Dataset not found."));
+        for id in &source_ids {
+            let allowed = state.db.can_read_object(id, &user.id, user.role == "admin").map_err(internal)?;
+            let dataset = state.db.get_object(id).map_err(internal)?;
+            if !allowed || dataset.as_ref().and_then(|obj| obj.get("type")).and_then(Value::as_str) != Some("dataset") {
+                return Err(ApiError::new(StatusCode::NOT_FOUND, "Dataset not found."));
+            }
         }
     }
 
@@ -1533,13 +1544,25 @@ pub(crate) async fn pipeline_research(
     let stage_started = Instant::now();
     let compute_result = if let Some(plan) = request.read_plan.as_ref() {
         let user = user.as_ref().ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "Authenticated user required"))?;
-        let target_prefix: String = request.target_dataset_id.chars().take(8).collect();
-        if plan.get("table").and_then(Value::as_str) != Some(format!("tbl_{target_prefix}").as_str())
-            || plan.get("joins").is_some_and(|v| v.as_array().is_none_or(|items| !items.is_empty())) {
-            return Err(ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "Research plan must use the target dataset ID alias without joins"));
+        let aliases: Vec<String> = source_ids.iter().map(|id| format!("tbl_{}", id.chars().take(8).collect::<String>())).collect();
+        let joined: Vec<&str> = match plan.get("joins") {
+            None => vec![],
+            Some(value) => value.as_array().ok_or_else(|| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "Invalid join list"))?
+                .iter().map(|item| item.get("table").and_then(Value::as_str).unwrap_or("")).collect(),
+        };
+        if plan.get("table").and_then(Value::as_str) != Some(aliases[0].as_str())
+            || joined != aliases[1..].iter().map(String::as_str).collect::<Vec<_>>()
+            || aliases.iter().collect::<HashSet<_>>().len() != aliases.len() {
+            return Err(ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "Research plan must use ordered authorized dataset ID aliases"));
         }
-        sql_engine::execute_dataset_read_plan(plan, &state.db, &user.id, user.role == "admin", &request.target_dataset_id)
-            .map_err(|_| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "Invalid or unauthorized research read plan"))?
+        let result = sql_engine::execute_dataset_read_plan(plan, &state.db, &user.id, user.role == "admin", &source_ids)
+            .map_err(|_| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "Invalid or unauthorized research read plan"))?;
+        let recorded: HashSet<&str> = result.pointer("/provenance/input_sources").and_then(Value::as_array)
+            .into_iter().flatten().filter_map(Value::as_str).collect();
+        if recorded != source_ids.iter().map(String::as_str).collect() {
+            return Err(ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "Research computation source verification failed"));
+        }
+        result
     } else if let Some(user) = user.as_ref().filter(|user| user.role != "admin") {
         sql_engine::execute_sql_for_owner(&request.analysis_sql_or_python, &state.db, &user.id)
     } else {
@@ -1619,7 +1642,7 @@ pub(crate) async fn pipeline_research(
     let prompt = format!("Create verified executive summary for {}", request.goal_prompt);
     let context_data = vec![
         json!({"computation_output": compute_result}),
-        json!({"target_dataset": request.target_dataset_id}),
+        json!({"target_dataset": request.target_dataset_id, "source_dataset_ids": source_ids}),
         json!({"quality_pass": quality_pass}),
     ];
     let mut summary_lines: Vec<String> = Vec::new();
@@ -1639,6 +1662,8 @@ pub(crate) async fn pipeline_research(
         "pipeline_id": pipeline_id,
         "goal": request.goal_prompt,
         "target_dataset_id": request.target_dataset_id,
+        "source_dataset_ids": source_ids,
+        "quality_scope": "primary_dataset",
         "quality_pass": quality_pass,
         "ai_model": "dataos_deterministic_v1",
         "total_tokens": prompt_tokens + completion_tokens,
@@ -1662,16 +1687,12 @@ pub(crate) async fn pipeline_research(
         .unwrap_or_default()
         .to_string();
 
-    state
-        .db
-        .create_relationship(
-            &report_id,
-            &request.target_dataset_id,
-            "derived_from",
-            1.0,
+    for source_id in &source_ids {
+        state.db.create_relationship(
+            &report_id, source_id, "derived_from", 1.0,
             json!({"pipeline": pipeline_id}),
-        )
-        .map_err(internal)?;
+        ).map_err(internal)?;
+    }
 
     stages.push(json!({
         "stage": 4,
