@@ -1542,3 +1542,37 @@ async fn agent_read_plan_enforces_scope_and_rejects_legacy_sql() {
     let (status, body) = call(&app, Method::POST, route, Some(payload("agent_report", json!({"read_plan":plan}))), Some(&owner)).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
 }
+
+
+#[tokio::test]
+async fn structured_research_records_joined_sources_and_rejects_unreadable_sources() {
+    let (app, db) = test_app();
+    let owner = register(&app, &db, "operator").await;
+    let other = register(&app, &db, "operator").await;
+    let first = create_dataset(&app, &owner, SAMPLE_CSV).await;
+    let second = create_dataset(&app, &owner, SAMPLE_CSV).await;
+    let private = create_dataset(&app, &other, SAMPLE_CSV).await;
+    let payload = |joined: &str| {
+        let alias = format!("tbl_{}", &joined[..8]);
+        json!({
+            "goal_prompt": "Joined score count",
+            "target_dataset_id": first,
+            "joined_dataset_ids": [joined],
+            "read_plan": {"table":format!("tbl_{}", &first[..8]),"columns":[],
+                "joins":[{"table":alias,"kind":"inner","left":"name","right":{"table":alias,"column":"name"}}],
+                "aggregates":[{"fn":"count","as":"n"}]}
+        })
+    };
+    let route = "/api/agents/pipeline/read-plan";
+    let (status, body) = call(&app, Method::POST, route, Some(payload(&private)), Some(&owner)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    let (status, body) = call(&app, Method::POST, route, Some(payload(&second)), Some(&owner)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "completed");
+    assert_eq!(body["trace"]["stages"].as_array().unwrap().len(), 4);
+    let report_id = body["report_object_id"].as_str().unwrap();
+    let report = db.get_object(report_id).unwrap().unwrap();
+    assert_eq!(report["properties"]["source_dataset_ids"], json!([first, second]));
+    let (status, _) = call(&app, Method::GET, &format!("/api/objects/{report_id}"), None, Some(&other)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
