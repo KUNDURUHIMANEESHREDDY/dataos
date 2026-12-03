@@ -1468,6 +1468,9 @@ pub(crate) async fn pipeline_research(
         ));
     }
 
+    if request.read_plan.is_none() {
+        return Err(ApiError::new(StatusCode::GONE, "Legacy research execution is retired. Use /api/agents/pipeline/read-plan."));
+    }
     let mut source_ids = vec![request.target_dataset_id.clone()];
     if request.read_plan.is_some() {
         source_ids.extend(request.joined_dataset_ids.iter().cloned());
@@ -1532,15 +1535,7 @@ pub(crate) async fn pipeline_research(
         "duration_ms": ms_since(stage_started)
     }));
 
-    // Stage 2 — analysis agent: verified computation. The Rust runtime has no
-    // Python sandbox, so only read-only SQL can be honoured here.
-    let analysis = request.analysis_sql_or_python.trim();
-    if request.read_plan.is_none() && !analysis.to_uppercase().starts_with("SELECT") {
-        return Err(ApiError::new(
-            StatusCode::NOT_IMPLEMENTED,
-            "Stage 2 of the research pipeline requires Python compute for non-SELECT analysis, which has not been migrated to Rust. Pass a read-only SELECT statement.",
-        ));
-    }
+    // Stage 2 — analysis agent: verified structured computation.
     let stage_started = Instant::now();
     let compute_result = if let Some(plan) = request.read_plan.as_ref() {
         let user = user.as_ref().ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "Authenticated user required"))?;
@@ -1563,10 +1558,8 @@ pub(crate) async fn pipeline_research(
             return Err(ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "Research computation source verification failed"));
         }
         result
-    } else if let Some(user) = user.as_ref().filter(|user| user.role != "admin") {
-        sql_engine::execute_sql_for_owner(&request.analysis_sql_or_python, &state.db, &user.id)
     } else {
-        sql_engine::execute_sql(&request.analysis_sql_or_python, &state.db)
+        return Err(ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "Structured research read plan required"));
     };
     let compute_success = compute_result
         .get("success")
