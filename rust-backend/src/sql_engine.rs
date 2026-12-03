@@ -274,10 +274,11 @@ fn execute_sql_inner(db: &Db, owner_id: Option<&str>, plan: &Value, source_scope
         // Deny writes, schema changes, PRAGMAs, transactions, ATTACH/DETACH,
         // virtual-table operations, and unknown future SQLite authorizer actions.
         _ => Authorization::Deny,
-    }));
+    })).map_err(|e| format!("Could not install SQLite authorizer: {e}"))?;
 
     let deadline = Instant::now() + Duration::from_secs(MAX_QUERY_SECONDS);
-    conn.progress_handler(1_000, Some(move || Instant::now() >= deadline));
+    conn.progress_handler(1_000, Some(move || Instant::now() >= deadline))
+        .map_err(|e| format!("Could not install SQLite execution deadline: {e}"))?;
 
     let (compiled_sql, bound_params) = compile_read_plan(plan, &registered_schema)?;
     let mut stmt = conn.prepare(&compiled_sql).map_err(|e| e.to_string())?;
