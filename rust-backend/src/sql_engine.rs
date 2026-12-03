@@ -246,24 +246,33 @@ pub fn execute_read_plan(plan: &Value, db: &Db, principal_id: &str, is_admin: bo
     execute_sql_inner("", db, if is_admin { None } else { Some(principal_id) }, Some(plan), None)
 }
 
-pub fn execute_dataset_read_plan(plan: &Value, db: &Db, principal_id: &str, is_admin: bool, target_id: &str) -> Result<Value, String> {
+pub fn execute_dataset_read_plan(plan: &Value, db: &Db, principal_id: &str, is_admin: bool, source_ids: &[String]) -> Result<Value, String> {
     if principal_id.trim().is_empty() || plan.to_string().len() > MAX_QUERY_BYTES {
         return Err("Invalid read plan or principal".into());
     }
-    if !db.can_read_object(target_id, principal_id, is_admin)? {
-        return Err("Dataset not found".into());
+    if source_ids.is_empty() || source_ids.len() > 5 || source_ids.iter().collect::<HashSet<_>>().len() != source_ids.len() {
+        return Err("Invalid dataset scope".into());
     }
-    execute_sql_inner("", db, if is_admin { None } else { Some(principal_id) }, Some(plan), Some(target_id))
-}
-
-fn execute_sql_inner(query: &str, db: &Db, owner_id: Option<&str>, plan: Option<&Value>, target_id: Option<&str>) -> Result<Value, String> {
-    let start = std::time::Instant::now();
-    let datasets = if let Some(target_id) = target_id {
-        let object = db.get_object(target_id)?.ok_or("Dataset not found")?;
-        if object.get("type").and_then(Value::as_str) != Some("dataset") {
+    for id in source_ids {
+        if !db.can_read_object(id, principal_id, is_admin)? {
             return Err("Dataset not found".into());
         }
-        vec![object]
+    }
+    execute_sql_inner("", db, if is_admin { None } else { Some(principal_id) }, Some(plan), Some(source_ids))
+}
+
+fn execute_sql_inner(query: &str, db: &Db, owner_id: Option<&str>, plan: Option<&Value>, source_scope: Option<&[String]>) -> Result<Value, String> {
+    let start = std::time::Instant::now();
+    let datasets = if let Some(ids) = source_scope {
+        let mut objects = Vec::with_capacity(ids.len());
+        for id in ids {
+            let object = db.get_object(id)?.ok_or("Dataset not found")?;
+            if object.get("type").and_then(Value::as_str) != Some("dataset") {
+                return Err("Dataset not found".into());
+            }
+            objects.push(object);
+        }
+        objects
     } else if let Some(owner_id) = owner_id {
         db.list_objects_readable(owner_id, Some("dataset"), None, 100, 0)?
     } else {
