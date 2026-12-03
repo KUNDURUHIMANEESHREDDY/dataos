@@ -864,6 +864,7 @@ class ResearchReadPlanRequest(BaseModel):
     goal_prompt: str = Field(min_length=1, max_length=2000)
     target_dataset_id: str = Field(min_length=1, max_length=128)
     read_plan: Dict[str, Any]
+    joined_dataset_ids: List[str] = Field(default_factory=list, max_length=4)
     quality_rules: Optional[List[Dict[str, Any]]] = None
 
 
@@ -877,13 +878,19 @@ async def run_research_read_plan(
     if len(json.dumps(req.read_plan, ensure_ascii=False).encode("utf-8")) > 64 * 1024:
         raise HTTPException(status_code=413, detail="Read plan exceeds byte limit")
     def execute():
-        target = dataos.storage.get_object(req.target_dataset_id)
-        if target is None or target.type != ObjectType.DATASET.value or not _dataset_readable_by(target, current_user):
-            raise HTTPException(status_code=404, detail="Dataset not found")
+        source_ids = [req.target_dataset_id, *req.joined_dataset_ids]
+        if len(set(source_ids)) != len(source_ids) or any(not source or len(source) > 128 for source in source_ids):
+            raise HTTPException(status_code=422, detail="Invalid research dataset scope")
+        authorized = []
+        for source_id in source_ids:
+            obj = dataos.storage.get_object(source_id)
+            if obj is None or obj.type != ObjectType.DATASET.value or not _dataset_readable_by(obj, current_user):
+                raise HTTPException(status_code=404, detail="Dataset not found")
+            authorized.append(obj)
         try:
             return dataos.multi_agent.run_end_to_end_research_pipeline(
-                goal_prompt=req.goal_prompt, target_dataset_id=target.id,
-                read_plan=req.read_plan, authorized_table_objects=[target],
+                goal_prompt=req.goal_prompt, target_dataset_id=source_ids[0],
+                read_plan=req.read_plan, authorized_table_objects=authorized,
                 query_principal=current_user.id, quality_rules=req.quality_rules,
             )
         except (ValueError, PermissionError) as exc:
