@@ -108,8 +108,7 @@ class AgentHarness:
                     if not step_output.get("success"):
                         raise ValueError("Invalid or unauthorized read plan")
                 else:
-                    # Existing internal pipeline compatibility; remove after aggregate migration.
-                    step_output = self.sql_engine.execute_sql(params["query"], agent_or_user=f"agent:{self.agent_id}")
+                    raise ValueError("Structured read plan and authorized scope required")
 
             elif cap_val == Capability.COMPUTE_PYTHON.value:
                 step_output = self.python_sandbox.execute_code(
