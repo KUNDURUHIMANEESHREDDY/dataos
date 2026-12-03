@@ -374,8 +374,8 @@ async fn explicit_read_acl_scopes_list_search_sql_and_never_grants_write() {
     let (status, query) = call(
         &app,
         Method::POST,
-        "/api/compute/sql",
-        Some(json!({"query": format!("SELECT name FROM {table} ORDER BY name")})),
+        "/api/compute/read-plan",
+        Some(json!({"table":table,"columns":["name"],"order_by":[{"column":"name","direction":"asc"}]})),
         Some(&reader),
     ).await;
     assert_eq!(status, StatusCode::OK, "reader SQL request failed: {query}");
@@ -595,8 +595,8 @@ async fn sql_executes_over_registered_dataset() {
     let (status, body) = call(
         &app,
         Method::POST,
-        "/api/compute/sql",
-        Some(json!({"query": format!("SELECT name, score FROM {table} ORDER BY score")})),
+        "/api/compute/read-plan",
+        Some(json!({"table":table,"columns":["name","score"],"order_by":[{"column":"score","direction":"asc"}]})),
         Some(&token),
     )
     .await;
@@ -615,8 +615,7 @@ async fn sql_executes_over_registered_dataset() {
         Some(&token),
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["success"], false, "write query must be refused: {body}");
+    assert_eq!(status, StatusCode::GONE, "write query must be refused: {body}");
 }
 
 #[tokio::test]
@@ -633,20 +632,19 @@ async fn sql_does_not_silently_choose_between_duplicate_dataset_aliases() {
     let (status, ambiguous) = call(
         &app,
         Method::POST,
-        "/api/compute/sql",
-        Some(json!({"query": "SELECT name FROM demo"})),
+        "/api/compute/read-plan",
+        Some(json!({"table":"demo","columns":["name"]})),
         Some(&token),
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(ambiguous["success"], false, "ambiguous alias unexpectedly resolved: {ambiguous}");
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "ambiguous alias unexpectedly resolved: {ambiguous}");
 
     for (table, expected_name) in [(&first_table, "first"), (&second_table, "second")] {
         let (status, result) = call(
             &app,
             Method::POST,
-            "/api/compute/sql",
-            Some(json!({"query": format!("SELECT name FROM {table}")})),
+            "/api/compute/read-plan",
+            Some(json!({"table":table,"columns":["name"]})),
             Some(&token),
         )
         .await;
@@ -672,12 +670,7 @@ async fn sql_authorizer_rejects_extension_loading() {
         Some(json!({"query": "SELECT load_extension('untrusted-extension')"})),
         Some(&token),
     ).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["success"], false, "extension loading must be denied: {body}");
-    assert!(
-        body["error"].as_str().unwrap_or("").to_ascii_lowercase().contains("not authorized"),
-        "expected SQLite authorizer denial, got: {body}"
-    );
+    assert_eq!(status, StatusCode::GONE, "raw extension request must be denied: {body}");
 }
 
 #[tokio::test]
@@ -685,29 +678,27 @@ async fn sql_enforces_query_and_result_limits() {
     let (app, db) = test_app();
     let token = register(&app, &db, "operator").await;
 
-    let oversized_query = format!("SELECT 1 -- {}", "x".repeat(64 * 1024));
+    let id = create_dataset(&app, &token, SAMPLE_CSV).await;
+    let table = format!("tbl_{}", &id[..8]);
+    let oversized_query = "x".repeat(64 * 1024);
     let (status, body) = call(
         &app,
         Method::POST,
-        "/api/compute/sql",
-        Some(json!({"query": oversized_query})),
+        "/api/compute/read-plan",
+        Some(json!({"table":table,"columns":["name"],"filters":[{"column":"name","op":"eq","value":oversized_query}]})),
         Some(&token),
     ).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["success"], false);
-    assert!(body["error"].as_str().unwrap_or("").contains("byte limit"));
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "oversized plan must be rejected: {body}");
 
-    let recursive_query = "WITH RECURSIVE seq(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM seq WHERE x < 10001) SELECT x FROM seq";
+
     let (status, body) = call(
         &app,
         Method::POST,
-        "/api/compute/sql",
-        Some(json!({"query": recursive_query})),
+        "/api/compute/read-plan",
+        Some(json!({"table":table,"columns":["name"],"limit":10001})),
         Some(&token),
     ).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["success"], false, "oversized result must be rejected: {body}");
-    assert!(body["error"].as_str().unwrap_or("").contains("row limit"));
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "oversized result limit must be rejected: {body}");
 }
 
 #[tokio::test]
@@ -1217,7 +1208,7 @@ async fn research_pipeline_runs_four_deterministic_stages() {
         Some(json!({
             "goal_prompt": "summarise alpha scores",
             "target_dataset_id": id,
-            "analysis_sql_or_python": format!("SELECT name, score FROM {table} ORDER BY score"),
+            "read_plan": {"table":table,"columns":["name","score"],"order_by":[{"column":"score","direction":"asc"}]},
             "quality_rules": [{"type": "row_count_min", "min_rows": 1}]
         })),
         Some(&token),
@@ -1270,7 +1261,7 @@ async fn research_pipeline_runs_four_deterministic_stages() {
         Some(&token),
     )
     .await;
-    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "must not fake Python compute: {body}");
+    assert_eq!(status, StatusCode::GONE, "must not fake legacy compute: {body}");
 }
 
 #[tokio::test]
@@ -1294,7 +1285,7 @@ async fn research_pipeline_cannot_read_or_report_another_users_dataset() {
         Some(json!({
             "goal_prompt": "summarise private scores",
             "target_dataset_id": alice_dataset,
-            "analysis_sql_or_python": format!("SELECT name, score FROM {bob_table}")
+            "read_plan": {"table":bob_table,"columns":["name","score"]}
         })),
         Some(&alice),
     ).await;
@@ -1311,7 +1302,7 @@ async fn research_pipeline_cannot_read_or_report_another_users_dataset() {
         Some(json!({
             "goal_prompt": "read foreign dataset",
             "target_dataset_id": bob_dataset,
-            "analysis_sql_or_python": format!("SELECT name, score FROM {alice_table}")
+            "read_plan": {"table":alice_table,"columns":["name","score"]}
         })),
         Some(&alice),
     ).await;
@@ -1451,31 +1442,18 @@ async fn sql_does_not_register_datasets_unreadable_by_principal() {
     // alias must not let another principal query its contents.
     let private_id = create_dataset(&app, &owner, SAMPLE_CSV).await;
     let private_table = format!("tbl_{}", &private_id[..8]);
-    let query = format!("SELECT name FROM {private_table} ORDER BY name");
+    let plan = json!({"table":private_table,"columns":["name"],"order_by":[{"column":"name","direction":"asc"}]});
 
     let (status, body) = call(
         &app,
         Method::POST,
-        "/api/compute/sql",
-        Some(json!({"query": query})),
+        "/api/compute/read-plan",
+        Some(plan),
         Some(&reader),
     )
     .await;
 
-    assert_eq!(status, StatusCode::OK, "SQL endpoint contract changed: {body}");
-    assert_eq!(
-        body["success"],
-        false,
-        "a principal must not query a dataset outside its read ACL: {body}"
-    );
-    assert!(
-        body["error"]
-            .as_str()
-            .unwrap_or("")
-            .to_ascii_lowercase()
-            .contains("no such table"),
-        "unreadable datasets must not be registered in the query schema: {body}"
-    );
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "a principal must not query a dataset outside its read ACL: {body}");
     assert!(
         !body.to_string().contains("alpha"),
         "private dataset content leaked through SQL: {body}"
