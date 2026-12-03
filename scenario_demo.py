@@ -113,7 +113,14 @@ def run_scenario():
 
     # 6. Real SQL and Python Execution
     print("\n[*] Step 6: Executing verifiable SQL and Python queries against real data...")
-    sql_res = dataos.sql("SELECT major, COUNT(*) as count, AVG(gpa) as avg_gpa FROM dataset GROUP BY major ORDER BY avg_gpa DESC;")
+    sql_res = dataos.read_plan(
+        {"table": f"tbl_{ds_obj.id[:8]}", "columns": ["major"], "group_by": ["major"],
+         "aggregates": [{"fn": "count", "as": "count"}, {"fn": "avg", "column": "gpa", "as": "avg_gpa"}],
+         "order_by": [{"column": "avg_gpa", "direction": "desc"}]},
+        authorized_table_objects=[ds_obj], agent_or_user="scenario-demo",
+    )
+    if not sql_res["success"]:
+        raise RuntimeError(sql_res["error"])
     print(f"  -> SQL Execution ({sql_res['execution_time_ms']} ms):")
     for row in sql_res["rows"]:
         print(f"     Major: {row['major']:<18} | Count: {row['count']} | Avg GPA: {round(row['avg_gpa'], 2)}")
