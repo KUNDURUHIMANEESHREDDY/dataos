@@ -200,7 +200,7 @@ fn execute_sql_inner(db: &Db, owner_id: Option<&str>, plan: &Value, source_scope
     } else {
         db.list_objects(Some("dataset"), None, 100, 0)?
     };
-    let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
+    let mut conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
     let mut registered_tables = Vec::new();
     let mut registered_schema = HashMap::new();
     let mut source_object_ids = Vec::new();
