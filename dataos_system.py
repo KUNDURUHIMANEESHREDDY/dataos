@@ -260,8 +260,12 @@ class DataOS:
         return self.ask_engine.ask(natural_language_query)
 
     def sql(self, query: str) -> Dict[str, Any]:
-        """Execute real SQL query against registered datasets."""
+        """Deprecated text interface; returns a failure without executing SQL."""
         return self.sql_engine.execute_sql(query)
+
+    def read_plan(self, plan: Dict[str, Any], *, authorized_table_objects: List[DataObject], agent_or_user: str) -> Dict[str, Any]:
+        """Execute a structured plan over a trusted caller-provided dataset scope."""
+        return self.sql_engine.execute_read_plan(plan, authorized_table_objects=authorized_table_objects, agent_or_user=agent_or_user)
 
     def python(self, code_str: str, input_object_ids: Optional[List[str]] = None) -> Dict[str, Any]:
         """Execute safe, sandboxed Python computation against loaded DataObjects."""
