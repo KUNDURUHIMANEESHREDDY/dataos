@@ -48,7 +48,7 @@ class TestDatabaseConnectorSecurity(unittest.TestCase):
             "PRAGMA query_only = OFF",
         ):
             with self.subTest(query=query):
-                with self.assertRaises(sqlite3.DatabaseError):
+                with self.assertRaises(PermissionError):
                     self.connector.execute_query(query)
 
         # The early read-only guard may reject obvious DDL before SQLite's
@@ -58,8 +58,16 @@ class TestDatabaseConnectorSecurity(unittest.TestCase):
         self.assertIn("orders", [item["name"] for item in self.connector.list_resources()])
 
     def test_read_only_sqlite_still_allows_select(self):
-        result = self.connector.execute_query("SELECT name FROM users")
+        result = self.connector.execute_read_plan({"table": "users", "columns": ["name"]}, authorized_resource_ids=["users"])
         self.assertEqual(result["rows"], [{"name": "Alice"}])
+
+    def test_structured_connector_rejects_out_of_scope_tables(self):
+        with self.assertRaises(ValueError):
+            self.connector.execute_read_plan({"table": "orders", "columns": ["id"]}, authorized_resource_ids=["users"])
+        with self.assertRaises(PermissionError):
+            self.connector.execute_read_plan({"table": "users", "columns": ["id"]}, authorized_resource_ids=["unknown"])
+        with self.assertRaises(PermissionError):
+            self.connector.execute_query("SELECT name FROM users")
 
     def test_postgres_schema_filter_uses_bound_parameters(self):
         class FakeCursor:
