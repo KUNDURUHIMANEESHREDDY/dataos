@@ -10,28 +10,6 @@ const MAX_QUERY_BYTES: usize = 64 * 1024;
 const MAX_QUERY_SECONDS: u64 = 5;
 const MAX_RESULT_ROWS: usize = 10_000;
 
-const FORBIDDEN_KEYWORDS: &[&str] = &[
-    "insert", "update", "delete", "drop", "alter", "attach", "detach", "pragma",
-    "vacuum", "replace", "create", "truncate",
-];
-
-fn is_read_only(query: &str) -> bool {
-    let lowered = query.to_lowercase();
-    let normalized = lowered.replace(['\n', '\r', '\t'], " ");
-    let starts_ok = normalized.split_whitespace().next().map(|word| {
-        matches!(word.trim_start_matches('('), "select" | "with")
-    }).unwrap_or(false);
-    if !starts_ok {
-        return false;
-    }
-    FORBIDDEN_KEYWORDS.iter().all(|keyword| !contains_word(&normalized, keyword))
-}
-
-fn contains_word(haystack: &str, needle: &str) -> bool {
-    haystack.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-        .any(|token| token == needle)
-}
-
 fn sanitize_table_name(input: &str) -> String {
     let sanitized: String = input
         .chars()
@@ -178,62 +156,6 @@ fn value_ref_to_json(value: ValueRef<'_>) -> Value {
     }
 }
 
-pub fn execute_sql(query: &str, db: &Db) -> Value {
-    execute_sql_scoped(query, db, None)
-}
-
-/// Execute a read-only query against only the datasets owned by one principal.
-/// This is used by user-scoped workflows; global SQL remains an admin-only route.
-pub fn execute_sql_for_owner(query: &str, db: &Db, owner_id: &str) -> Value {
-    execute_sql_scoped(query, db, Some(owner_id))
-}
-
-fn execute_sql_scoped(query: &str, db: &Db, owner_id: Option<&str>) -> Value {
-    if query.as_bytes().len() > MAX_QUERY_BYTES {
-        let error = format!("SQL query exceeds the {MAX_QUERY_BYTES}-byte limit");
-        return json!({
-            "success": false,
-            "query": query,
-            "columns": [],
-            "row_count": 0,
-            "rows": [],
-            "execution_time_ms": 0.0,
-            "registered_tables": [], "ambiguous_table_names": [],
-            "provenance": {"engine": "rust-sqlite", "query_text": query, "error": error},
-            "error": error
-        });
-    }
-
-    if !is_read_only(query) {
-        return json!({
-            "success": false,
-            "query": query,
-            "columns": [],
-            "row_count": 0,
-            "rows": [],
-            "execution_time_ms": 0.0,
-            "registered_tables": [], "ambiguous_table_names": [],
-            "provenance": {"engine": "rust-sqlite", "query_text": query, "error": "Only read-only SELECT/WITH queries are permitted"},
-            "error": "Only read-only SELECT/WITH queries are permitted"
-        });
-    }
-
-    match execute_sql_inner(query, db, owner_id, None, None) {
-        Ok(value) => value,
-        Err(error) => json!({
-            "success": false,
-            "query": query,
-            "columns": [],
-            "row_count": 0,
-            "rows": [],
-            "execution_time_ms": 0.0,
-            "registered_tables": [], "ambiguous_table_names": [],
-            "provenance": {"engine": "rust-sqlite", "query_text": query, "error": error},
-            "error": error
-        }),
-    }
-}
-
 /// Execute a bounded structured plan over the authenticated user's readable datasets.
 /// An explicit admin decision is required for global scope; no anonymous fallback.
 pub fn execute_read_plan(plan: &Value, db: &Db, principal_id: &str, is_admin: bool) -> Result<Value, String> {
@@ -243,7 +165,7 @@ pub fn execute_read_plan(plan: &Value, db: &Db, principal_id: &str, is_admin: bo
     if plan.to_string().len() > MAX_QUERY_BYTES {
         return Err("Read plan exceeds byte limit".into());
     }
-    execute_sql_inner("", db, if is_admin { None } else { Some(principal_id) }, Some(plan), None)
+    execute_sql_inner(db, if is_admin { None } else { Some(principal_id) }, plan, None)
 }
 
 pub fn execute_dataset_read_plan(plan: &Value, db: &Db, principal_id: &str, is_admin: bool, source_ids: &[String]) -> Result<Value, String> {
@@ -258,10 +180,10 @@ pub fn execute_dataset_read_plan(plan: &Value, db: &Db, principal_id: &str, is_a
             return Err("Dataset not found".into());
         }
     }
-    execute_sql_inner("", db, if is_admin { None } else { Some(principal_id) }, Some(plan), Some(source_ids))
+    execute_sql_inner(db, if is_admin { None } else { Some(principal_id) }, plan, Some(source_ids))
 }
 
-fn execute_sql_inner(query: &str, db: &Db, owner_id: Option<&str>, plan: Option<&Value>, source_scope: Option<&[String]>) -> Result<Value, String> {
+fn execute_sql_inner(db: &Db, owner_id: Option<&str>, plan: &Value, source_scope: Option<&[String]>) -> Result<Value, String> {
     let start = std::time::Instant::now();
     let datasets = if let Some(ids) = source_scope {
         let mut objects = Vec::with_capacity(ids.len());
@@ -357,10 +279,7 @@ fn execute_sql_inner(query: &str, db: &Db, owner_id: Option<&str>, plan: Option<
     let deadline = Instant::now() + Duration::from_secs(MAX_QUERY_SECONDS);
     conn.progress_handler(1_000, Some(move || Instant::now() >= deadline));
 
-    let (compiled_sql, bound_params) = match plan {
-        Some(plan) => compile_read_plan(plan, &registered_schema)?,
-        None => (query.to_string(), Vec::new()),
-    };
+    let (compiled_sql, bound_params) = compile_read_plan(plan, &registered_schema)?;
     let mut stmt = conn.prepare(&compiled_sql).map_err(|e| e.to_string())?;
     if !stmt.readonly() {
         return Err("Only read-only SQL statements are permitted".to_string());
@@ -382,7 +301,7 @@ fn execute_sql_inner(query: &str, db: &Db, owner_id: Option<&str>, plan: Option<
 
     Ok(json!({
         "success": true,
-        "query": query,
+        "query": plan,
         "columns": columns,
         "row_count": records.len(),
         "rows": records,
@@ -391,7 +310,7 @@ fn execute_sql_inner(query: &str, db: &Db, owner_id: Option<&str>, plan: Option<
         "ambiguous_table_names": ambiguous_table_names,
         "provenance": {
             "engine": "rust-sqlite",
-            "query_text": query,
+            "query_text": plan,
             "input_sources": source_object_ids,
             "registered_tables": registered_tables,
             "row_count": records.len(),
