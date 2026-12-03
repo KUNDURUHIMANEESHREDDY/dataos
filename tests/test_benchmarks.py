@@ -168,18 +168,24 @@ class BenchmarkSQL(unittest.TestCase):
             )
             cls.dos.storage.save_object(obj)
 
+    def _read(self, plan):
+        datasets = self.dos.storage.list_objects(object_type=ObjectType.DATASET.value, limit=100)
+        result = self.sql_engine.execute_read_plan(plan, authorized_table_objects=datasets, agent_or_user="benchmark")
+        self.assertTrue(result["success"], result["error"])
+        return result
+
     def test_benchmark_select_all(self):
-        result = benchmark(lambda: self.sql_engine.execute_sql("SELECT * FROM table_0"))
+        result = benchmark(lambda: self._read({"table": "table_0", "columns": ["id", "value", "category"]}))
         print(f"\n  [SQL] SELECT * 1000 rows: {result['median_ms']}ms (p95: {result['p95_ms']}ms)")
         self.assertLess(result["median_ms"], 50)
 
     def test_benchmark_select_agg(self):
-        result = benchmark(lambda: self.sql_engine.execute_sql("SELECT category, SUM(value) as total FROM table_0 GROUP BY category"))
+        result = benchmark(lambda: self._read({"table": "table_0", "columns": ["category"], "group_by": ["category"], "aggregates": [{"fn": "sum", "column": "value", "as": "total"}]}))
         print(f"\n  [SQL] GROUP BY SUM: {result['median_ms']}ms (p95: {result['p95_ms']}ms)")
         self.assertLess(result["median_ms"], 50)
 
     def test_benchmark_select_where(self):
-        result = benchmark(lambda: self.sql_engine.execute_sql("SELECT * FROM table_0 WHERE value > 5000"))
+        result = benchmark(lambda: self._read({"table": "table_0", "columns": ["id", "value", "category"], "filters": [{"column": "value", "op": "gt", "value": 5000}]}))
         print(f"\n  [SQL] WHERE filter: {result['median_ms']}ms (p95: {result['p95_ms']}ms)")
         self.assertLess(result["median_ms"], 50)
 
