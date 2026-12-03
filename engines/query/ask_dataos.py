@@ -65,6 +65,10 @@ class AskDataOSEngine:
         """
         q_clean = query.strip()
         q_lower = q_clean.lower()
+        if re.match(r"^(SELECT|WITH|SHOW|DESCRIBE)\b", q_clean, re.IGNORECASE):
+            return {"query": query, "intent": "SQL_QUERY", "success": False,
+                    "answer": "SQL text is not supported here. Use the authenticated structured read-plan endpoint.",
+                    "evidence": [], "execution_details": {"success": False}}
         target_obj = self._extract_target_object(q_clean)
 
         # ---------------------------------------------------------------------
@@ -110,15 +114,6 @@ class AskDataOSEngine:
         # ---------------------------------------------------------------------
         # INTENT 3: SQL EXECUTION
         # ---------------------------------------------------------------------
-        if q_clean.upper().startswith("SELECT"):
-            sql_res = self.sql_engine.execute_sql(q_clean)
-            return {
-                "query": query,
-                "intent": "SQL_QUERY",
-                "answer": f"Executed SQL successfully. Returned {sql_res['row_count']} row(s).",
-                "evidence": sql_res.get("rows", []),
-                "execution_details": sql_res
-            }
 
         # ---------------------------------------------------------------------
         # INTENT 4: DATASET PROFILING & STATISTICS
