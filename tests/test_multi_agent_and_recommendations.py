@@ -81,6 +81,28 @@ class TestMultiAgentAndRecommendations(unittest.TestCase):
         self.assertEqual(len(rels), 1)
         self.assertEqual(rels[0].target, self.dataset_obj.id)
 
+    def test_structured_research_pipeline(self):
+        result = self.pipeline.run_end_to_end_research_pipeline(
+            goal_prompt="Average score by section",
+            target_dataset_id=self.dataset_obj.id,
+            read_plan={"table": f"tbl_{self.dataset_obj.id[:8]}", "columns": ["section"],
+                       "group_by": ["section"], "aggregates": [
+                           {"fn": "avg", "column": "score", "as": "average"}]},
+            authorized_table_objects=[self.dataset_obj], query_principal="research-user",
+        )
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(len(result["trace"]["stages"]), 4)
+        report = self.storage.get_object(result["report_object_id"])
+        self.assertEqual(report.permissions["owner"], "research-user")
+        self.assertEqual(report.permissions["read"], ["research-user"])
+        self.assertEqual(self.storage.list_relationships(source_id=report.id)[0].target, self.dataset_obj.id)
+        with self.assertRaises(PermissionError):
+            self.pipeline.run_end_to_end_research_pipeline(
+                goal_prompt="Unavailable dataset", target_dataset_id=self.dataset_obj.id,
+                read_plan={"table": f"tbl_{self.dataset_obj.id[:8]}", "columns": ["score"]},
+                authorized_table_objects=[], query_principal="research-user",
+            )
+
     def test_graph_recommendation_engine(self):
         """Rule #57: Suggest missing connections and candidate relationships with explainable evidence."""
         # Create 3 objects:
