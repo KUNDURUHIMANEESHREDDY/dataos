@@ -45,7 +45,11 @@ class TestMultiAgentAndRecommendations(unittest.TestCase):
         res = self.pipeline.run_end_to_end_research_pipeline(
             goal_prompt="Analyze exam score variance by section in grades dataset",
             target_dataset_id=self.dataset_obj.id,
-            analysis_sql_or_python="SELECT section, AVG(score) as avg_score, COUNT(*) as count FROM grades GROUP BY section ORDER BY avg_score DESC;",
+            read_plan={"table": f"tbl_{self.dataset_obj.id[:8]}", "columns": ["section"],
+                       "group_by": ["section"], "aggregates": [
+                           {"fn": "avg", "column": "score", "as": "avg_score"}, {"fn": "count", "as": "count"}],
+                       "order_by": [{"column": "avg_score", "direction": "desc"}]},
+            authorized_table_objects=[self.dataset_obj], query_principal="test-research",
             quality_rules=[
                 {"type": "row_count_min", "min_rows": 2},
                 {"type": "not_null", "column": "score", "max_null_ratio": 0.0}
