@@ -80,7 +80,10 @@ def run_scenario():
     print("\n[*] Step 3: Ingesting artifacts and automatically constructing Universal Objects...")
     ingested_objects = {}
     for filename, filepath in artifacts.items():
-        res = dataos.ingest(filepath, discover_relations=True)
+        # These are the demo's own files. Supply bytes and the explicit filename;
+        # strings are content, not implicit filesystem paths.
+        with open(filepath, "rb") as artifact:
+            res = dataos.ingest(artifact.read(), filename=filename, discover_relations=True)
         obj_id = res["primary_object_id"]
         ingested_objects[filename] = obj_id
         ingested = dataos.objects.get(obj_id)
