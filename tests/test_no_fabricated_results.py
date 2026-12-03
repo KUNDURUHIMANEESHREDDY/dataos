@@ -63,7 +63,12 @@ class TestNoFabricatedResults(unittest.TestCase):
     def test_grounding_accepts_verified_real_data_assertions(self):
         """Invariant: Grounding engine accepts assertions with verifiable computation on real data."""
         # 1. Run real SQL computation
-        sql_res = self.sql_engine.execute_sql("SELECT SUM(amount) as total_completed FROM transactions WHERE status = 'completed';")
+        sql_res = self.sql_engine.execute_read_plan(
+            {"table": "transactions", "columns": [],
+             "aggregates": [{"fn": "sum", "column": "amount", "as": "total_completed"}],
+             "filters": [{"column": "status", "op": "eq", "value": "completed"}]},
+            authorized_table_objects=[self.dataset_obj], agent_or_user="test",
+        )
         self.assertTrue(sql_res["success"])
         real_sum = sql_res["rows"][0]["total_completed"]
         self.assertEqual(real_sum, 750.0)  # 100 + 250 + 400
