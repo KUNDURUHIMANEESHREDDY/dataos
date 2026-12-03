@@ -416,16 +416,8 @@ async fn auth_users(State(state): State<AppState>, Extension(CurrentUser(user)):
     ok_json(json!({"total": users.len(), "users": users}))
 }
 
-async fn compute_sql(
-    State(state): State<AppState>,
-    Extension(CurrentUser(user)): Extension<CurrentUser>,
-    Json(req): Json<QueryRequest>,
-) -> Json<Value> {
-    let result = match user.filter(|user| user.role != "admin") {
-        Some(user) => sql_engine::execute_sql_for_owner(&req.query, &state.db, &user.id),
-        None => sql_engine::execute_sql(&req.query, &state.db),
-    };
-    Json(result)
+async fn compute_sql() -> Result<Json<Value>, ApiError> {
+    Err(ApiError::new(StatusCode::GONE, "SQL text is retired. Use /api/compute/read-plan."))
 }
 
 async fn compute_read_plan(
@@ -480,10 +472,7 @@ async fn unified_query(State(state): State<AppState>, Extension(CurrentUser(user
     }
 
     match resolved.as_str() {
-        "sql" => Ok(Json(match user.as_ref().filter(|user| user.role != "admin") {
-            Some(user) => sql_engine::execute_sql_for_owner(&req.query, &state.db, &user.id),
-            None => sql_engine::execute_sql(&req.query, &state.db),
-        })),
+        "sql" => Err(ApiError::new(StatusCode::GONE, "SQL text is retired. Use /api/compute/read-plan.")),
         "python" => Err(ApiError::new(StatusCode::FORBIDDEN, "Python compute is not available in the Rust backend until an equivalent sandbox is implemented and reviewed.")),
         "search" => Ok(Json(search_objects(&state.db, &req.query, 20, user.as_ref()))),
         "ask" | "natural_language" => Err(ApiError::new(StatusCode::NOT_IMPLEMENTED, "The natural-language Ask engine has not been migrated to the Rust backend yet.")),
