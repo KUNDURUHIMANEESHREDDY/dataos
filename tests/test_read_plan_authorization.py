@@ -87,3 +87,51 @@ def test_agent_read_plan_uses_user_scope_and_rejects_legacy_sql(scoped_client):
     assert invoke({"read_plan": plan}, viewer).status_code == 403
     assert invoke({"read_plan": plan}).status_code == 401
     assert invoke({"read_plan": plan}, alice, agent="agent_report").status_code == 403
+
+
+def test_joined_research_http_persists_lineage(monkeypatch, tmp_path):
+    from dataos_system import DataOS
+    from secrets import token_hex
+
+    monkeypatch.setenv("DATAOS_JWT_SECRET", token_hex(32))
+    users = UserStore(db_path=str(tmp_path / "research-users.db"))
+    runtime = DataOS(db_path=str(tmp_path / "research-data.db"))
+    monkeypatch.setattr(app_module, "dataos", runtime)
+    monkeypatch.setattr(authorization, "_user_store", users)
+    monkeypatch.setattr(app_module, "get_user_store", lambda: users)
+    owner = users.register("owner", "owner@example.test", "password123", role=Role.OPERATOR.value)
+    other = users.register("other", "other@example.test", "password123", role=Role.OPERATOR.value)
+
+    def dataset(name, principal):
+        return runtime.storage.save_object(DataObject(
+            type=ObjectType.DATASET.value, properties={"table_name": name},
+            content=[{"k": 1, "amount": 5}, {"k": 2, "amount": 7}],
+            permissions={"owner": principal, "read": [principal], "write": [principal]},
+        ))
+    first, second, private = dataset("first", owner.id), dataset("second", owner.id), dataset("private", other.id)
+    client = TestClient(app_module.app)
+    def headers(user):
+        return {"Authorization": "Bearer " + issue_jwt(user.id, user.role)}
+    def payload(joined):
+        alias = f"tbl_{joined.id[:8]}"
+        return {"goal_prompt": "Count joined rows", "target_dataset_id": first.id,
+                "joined_dataset_ids": [joined.id], "read_plan": {
+                    "table": f"tbl_{first.id[:8]}", "columns": [],
+                    "joins": [{"table": alias, "kind": "inner", "left": "k",
+                               "right": {"table": alias, "column": "k"}}],
+                    "aggregates": [{"fn": "count", "as": "n"}]}}
+    route = "/api/agents/pipeline/read-plan"
+    try:
+        assert client.post(route, json=payload(second)).status_code == 401
+        assert client.post(route, json=payload(private), headers=headers(owner)).status_code == 404
+        response = client.post(route, json=payload(second), headers=headers(owner))
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["status"] == "completed"
+        report = runtime.storage.get_object(body["report_object_id"])
+        assert set(report.properties["source_dataset_ids"]) == {first.id, second.id}
+        assert {rel.target for rel in runtime.storage.list_relationships(source_id=report.id)} == {first.id, second.id}
+        assert report.permissions["read"] == [owner.id]
+    finally:
+        runtime.close()
+        users.close()
