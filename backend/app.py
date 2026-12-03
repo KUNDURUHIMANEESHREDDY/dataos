@@ -553,8 +553,7 @@ async def graph_analytics(algorithm: str = "pagerank"):
 
 @app.post("/api/compute/sql", summary="Execute SQL Query")
 async def compute_sql(req: SQLQueryRequest):
-    res = dataos.sql(req.query)
-    return res
+    raise HTTPException(status_code=410, detail="SQL text is retired. Use /api/compute/read-plan.")
 
 
 def _dataset_readable_by(obj: DataObject, user: User) -> bool:
@@ -623,7 +622,7 @@ async def query_unified(req: UnifiedQueryRequest, current_user: Optional[User] =
         )
 
     if query_type == "sql":
-        return dataos.sql(req.query)
+        raise HTTPException(status_code=410, detail="SQL text is retired. Use /api/compute/read-plan.")
     if query_type == "python":
         require_python_compute_enabled()
         return dataos.python(req.query)
@@ -850,13 +849,7 @@ class MultiAgentPipelineRequest(BaseModel):
 
 @app.post("/api/agents/pipeline/research", summary="Run Composable Multi-Agent Research Pipeline (Rule #20)")
 async def run_multi_agent_pipeline_api(req: MultiAgentPipelineRequest):
-    res = dataos.multi_agent.run_end_to_end_research_pipeline(
-        goal_prompt=req.goal_prompt,
-        target_dataset_id=req.target_dataset_id,
-        analysis_sql_or_python=req.analysis_sql_or_python,
-        quality_rules=req.quality_rules,
-    )
-    return res
+    raise HTTPException(status_code=410, detail="Legacy research execution is retired. Use /api/agents/pipeline/read-plan.")
 
 
 class ResearchReadPlanRequest(BaseModel):
