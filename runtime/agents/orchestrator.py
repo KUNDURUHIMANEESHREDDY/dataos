@@ -112,6 +112,8 @@ class MultiAgentPipeline:
         Stage 3: Quality Agent evaluates data quality assertions.
         Stage 4: Report Agent synthesizes verified findings into a first-class Grounded Report DataObject.
         """
+        if read_plan is None:
+            raise ValueError("Structured research read plan required")
         if read_plan is not None:
             if not isinstance(read_plan, dict) or analysis_sql_or_python or authorized_table_objects is None or not query_principal:
                 raise PermissionError("Explicit authorized dataset scope and principal required")
@@ -174,16 +176,8 @@ class MultiAgentPipeline:
         s2_start = time.time()
         if read_plan is not None:
             compute_res = verified_compute
-        elif analysis_sql_or_python.strip().upper().startswith("SELECT"):
-            compute_res = self.analysis_agent.execute_capability(
-                Capability.QUERY_SQL,
-                {"query": analysis_sql_or_python}
-            )
         else:
-            compute_res = self.analysis_agent.execute_capability(
-                Capability.COMPUTE_PYTHON,
-                {"code": analysis_sql_or_python, "input_object_ids": [target_dataset_id]}
-            )
+            raise ValueError("Structured research read plan required")
         s2_duration = round((time.time() - s2_start) * 1000.0, 2)
         pipeline_trace["stages"].append({
             "stage": 2,
